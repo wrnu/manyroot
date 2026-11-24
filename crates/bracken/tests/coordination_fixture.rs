@@ -96,9 +96,9 @@ fn the_binary_reads_the_coordination_fixture_unchanged() {
     let want = [
         "cache/.gitignore",
         "cache/clock",
-        "cache/index-v1-1.sqlite",
-        "cache/index-v1-1.sqlite-shm",
-        "cache/index-v1-1.sqlite-wal",
+        "cache/index-v2-1.sqlite",
+        "cache/index-v2-1.sqlite-shm",
+        "cache/index-v2-1.sqlite-wal",
         "cache/snapshot",
     ]
     .map(PathBuf::from);

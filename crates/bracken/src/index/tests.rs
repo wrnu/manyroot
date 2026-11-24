@@ -1020,8 +1020,6 @@ fn the_last_generation_damaged_doesnt_overflow() {
     assert!(got.is_err(), "no generation after the last, so the index isn't used: {got:?}");
 }
 
-/// Security review note 4: syncing never waits on a FIFO put where an object or a shard was.
-#[cfg(unix)]
 #[test]
 fn the_wal_stays_bounded_across_commands() {
     // No checkpoint on close: without the truncation, each process's first connection rebuilt the WAL's
@@ -1058,7 +1056,15 @@ fn the_wal_stays_bounded_across_commands() {
 
 #[test]
 fn durable_syncs_files_and_directories() {
+    // Real syncs on this thread until the end of the test, even if an assertion fails first.
+    struct Real;
+    impl Drop for Real {
+        fn drop(&mut self) {
+            REAL_SYNC.with(|r| r.set(false));
+        }
+    }
     REAL_SYNC.with(|r| r.set(true));
+    let _real = Real;
     let tmp = tempfile::tempdir().expect("tmp");
     let dir = ground(tmp.path());
     grow(&dir, 54, 20);
@@ -1067,9 +1073,10 @@ fn durable_syncs_files_and_directories() {
     let file = Store::open(&dir).expect("valid").graph().iter().map(|c| object_path(&dir, &c.id())).next();
     let paths = [file.expect("an object"), dir.join("objects")];
     assert_eq!(durable(&paths).expect("synced"), 2);
-    REAL_SYNC.with(|r| r.set(false));
 }
 
+/// Security review note 4: syncing never waits on a FIFO put where an object or a shard was.
+#[cfg(unix)]
 #[test]
 fn a_fifo_in_the_sync_list_is_refused_without_waiting() {
     let tmp = tempfile::tempdir().expect("tmp");
@@ -1165,8 +1172,8 @@ fn a_row_deleted_under_a_clean_stamp_fails_the_full_check() {
     }
 }
 
-/// Section 8, Read-only: with an index already there, the view and a replica whose cache/ can't be
-/// written leave it as it was, and make no `-wal` or `-shm`.
+/// Section 8, Read-only: with an index already there, its `-wal` and `-shm` included, the view and a
+/// replica whose cache/ can't be written leave every file in cache/ byte for byte as it was.
 #[cfg(unix)]
 #[test]
 fn an_existing_index_is_left_unchanged_by_the_view_and_a_read_only_cache() {

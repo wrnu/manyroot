@@ -177,6 +177,7 @@ CREATE TABLE ref    (target INTEGER, rkind INTEGER, src INTEGER, ck BLOB NOT NUL
                      PRIMARY KEY (target, rkind, src)) WITHOUT ROWID;
 CREATE TABLE fwd    (src_end INTEGER, rkind INTEGER, rel INTEGER, to_end INTEGER, ck BLOB NOT NULL,
                      PRIMARY KEY (src_end, rkind, rel)) WITHOUT ROWID;     -- relations by `from`
+CREATE INDEX fwd_to ON fwd(to_end, rkind);                                 -- and by `to` (version 2)
 CREATE TABLE hidden (seq INTEGER PRIMARY KEY, ck BLOB NOT NULL);           -- what --current hides
 CREATE TABLE shard  (n INTEGER PRIMARY KEY,          -- 0..255; no row means dirty
                      present INTEGER NOT NULL,       -- 0: reconciled as absent
@@ -231,9 +232,10 @@ process adds each row once.
 - `ref` for a relation (both ends), evidence or a retraction, and `fwd` for a
   relation. A referrer's author comes from joining `obj` on `src`, and a
   relation's other end from `fwd`, which is what `CurrentView`'s `others` needs.
-  `fwd` is keyed by `src_end`, but `others` asks by `to_end` as well, so PR 3,
-  which answers it from the index, adds an index on `fwd(to_end)` (a schema
-  version bump);
+  `fwd` is keyed by `src_end`, but `others` asks by `to_end` as well, so PR 3a
+  adds the index `fwd_to` on `fwd(to_end, rkind)`, as schema version 2. A
+  version 1 file is left where it is: an older binary still uses it, and it
+  can be deleted once none does;
 - `pos`, as above.
 
 Contributions found together by freshness are inserted in causal order across
@@ -554,8 +556,8 @@ is SQLite's documented corruption case.
   - Every row a read or a refresh uses is checked against its `ck`: rows it
     returns, rows it joins through (an `agent` key, a `parent` or `child` edge),
     the `head` rows, the `shard` stamps freshness compares, and each `meta`
-    value it reads (`schema_version`, ground, device and inode, `derived_stale`,
-    `fs_clock`).
+    value it reads (`schema_version`, ground, device and inode, `key`, `ids`,
+    `derived_stale`, `fs_clock`).
   - `meta`'s checksums are checked before any of its values is compared, so a
     damaged `schema_version` is damage, not another version's file.
   - A returned row is also checked against the query that asked for it: the ids
@@ -677,7 +679,7 @@ Each property maps to a test, in PR 2 unless marked PR 3:
 | Clock | stamps are judged against `cache/clock`'s mtime: a local clock offset changes nothing; with `fs_clock` ahead of *T*, every shard is dirty on that same open, before any stamp is compared; a `cache/clock` that can't be written records no stamps |
 | Filesystems | an unlisted filesystem type records no stamps |
 | mtime reset | a shard whose mtime is put back is still dirty (ctime) |
-| Write order | a write's transaction leaves its shard without a row; the write's own object and shard directory are fsynced by the index transaction (the store syncs only the file) |
+| Write order | a write's transaction leaves its shard without a row; the index transaction fsyncs the write's shard directory, `objects/` only for a shard new to the index, and every object it adds but those the write's own store synced (the store syncs only the file) |
 | Sync before commit | with every sync failing, a first build, a rebuild, a freshness refresh and a write's refresh each commit nothing; with syncs working, each syncs every object it names, its shard and `objects/` |
 | Reads write nothing | a refresh that records and adds nothing leaves the index file and its WAL byte for byte unchanged |
 | The WAL stays bounded | across 80 commands that each commit, the WAL never passes twice the truncation limit; a refresh that writes nothing leaves even a WAL past the limit as it was |
@@ -686,7 +688,7 @@ Each property maps to a test, in PR 2 unless marked PR 3:
 | Concurrency | several processes refreshing a stale, missing or damaged index at once agree, and each object is added once |
 | Rebuild under an open connection | a rebuild, or a move to a new generation, while another connection reads: both answer what the full computation gives |
 | Damage | a file that isn't a database moves to a new generation; a schema version or ground mismatch rebuilds; SQLITE_BUSY falls back without a rebuild |
-| Value corruption | a byte changed in a row of each table fails that row's checksum on read, rebuilds the index, and the read's answer equals the full computation's (as `tests/snapshot.rs` does for the snapshot). The cases include an `agent` key, a `head` row, a `parent` and a `child` edge, a `shard` stamp, and each `meta` value: `schema_version`, ground, `file` (device and inode), `derived_stale` and `fs_clock`. A row deleted with a clean stamp fails the full check |
+| Value corruption | a byte changed in a row of each table fails that row's checksum on read, rebuilds the index, and the read's answer equals the full computation's (as `tests/snapshot.rs` does for the snapshot). The cases include an `agent` key, a `head` row, a `parent` and a `child` edge, a `shard` stamp, and each `meta` value: `schema_version`, ground, `file` (device and inode), `derived_stale`, `fs_clock`, `ids` and `key`. A row deleted with a clean stamp fails the full check |
 | Schema versions | two schema versions alternating on one Ground don't rebuild each other's file |
 | Widths | `timestamp_ms` = u64::MAX indexes, and orders after every smaller value |
 | Read-only | `bracken view` and a replica with a read-only `cache/` leave every file under `cache/` unchanged, index files included, and answer as the full path does |
