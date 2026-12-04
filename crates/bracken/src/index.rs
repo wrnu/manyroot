@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use manyroot::{Body, BodyKind, Contribution, ContributionId, RelationKind, Store, Verdict};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -356,15 +356,13 @@ pub fn path(dir: &Path) -> Result<PathBuf> {
 /// so the next generation is used (security review note 2). The connection distrusts the file's schema:
 /// no SQL functions run from it, and defensive mode refuses writes that could corrupt it (note 5).
 fn open_db(path: &Path, busy: Duration) -> Result<Connection> {
-    if let Ok(m) = std::fs::symlink_metadata(path)
-        && !m.file_type().is_file()
-    {
-        return Err(NotAFile.into());
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => return Err(NotAFile.into()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_in_wal(path)?,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.pragma_update(None, "trusted_schema", "OFF")?;
@@ -374,10 +372,52 @@ fn open_db(path: &Path, busy: Duration) -> Result<Connection> {
     // so the index falls behind and freshness finds again what it lacks.
     conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.busy_timeout(busy)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // Every index file is made in WAL mode (create_in_wal), which the file's header keeps, so this only
+    // reads it. Changing the mode needs an exclusive lock that SQLite doesn't wait for.
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cell_size_check", "ON")?;
     Ok(conn)
+}
+
+/// Makes the index file at `path`, already in WAL mode, if no one else has: built under a private name
+/// beside it and hard-linked into place, which fails if `path` appeared meanwhile, then that name removed.
+/// Processes that opened a new file together and each switched it to WAL got SQLITE_BUSY, which SQLite
+/// returns for a journal-mode change without waiting, or an I/O error while one was still in
+/// rollback-journal mode (stress runs of `concurrent_refreshes_agree_and_add_each_object_once`).
+fn create_in_wal(path: &Path) -> Result<()> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("no random name for a new index file: {e}"))?;
+    let name = path.file_name().context("an index path has a file name")?.to_string_lossy();
+    let private = path.with_file_name(format!(".{name}.{}.new", hex(&nonce)));
+    let made = (|| -> Result<()> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(&private, flags)?;
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        ensure!(mode.eq_ignore_ascii_case("wal"), "a new index file stayed in {mode} mode");
+        // Closing the only connection checkpoints and removes the -wal and -shm; the header keeps WAL.
+        conn.close().map_err(|(_, e)| e)?;
+        match std::fs::hard_link(&private, path) {
+            Ok(()) => Ok(()),
+            // Another process made it first: theirs is used.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("linking a new index file to {}", path.display())),
+        }
+    })();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", private.display()));
+    }
+    made
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// SQLite saying the file isn't a sound database: a new generation (section 6, Rebuilds).

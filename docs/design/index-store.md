@@ -154,6 +154,12 @@ with its `-wal` and `-shm` files.
 
 - The generation starts at 1. A binary uses the highest generation of its own
   schema version (section 6, Rebuilds).
+- A new file is made already in WAL mode, under a private name beginning with
+  `.` beside it, and hard-linked into place; if another process linked first,
+  its file is used. Processes that each created the file and switched it to
+  WAL failed: SQLite returns SQLITE_BUSY for a journal-mode change without
+  waiting, and a connection still in rollback-journal mode saw I/O errors. A
+  command then only fell back to the full path, but a test failed (PR 3a).
 - The index creates `cache/` and its `.gitignore` of `*` if they're missing, as the
   snapshot does today, so retiring the snapshot leaves them in place.
 
@@ -685,7 +691,7 @@ Each property maps to a test, in PR 2 unless marked PR 3:
 | The WAL stays bounded | across 80 commands that each commit, the WAL never passes twice the truncation limit; a refresh that writes nothing leaves even a WAL past the limit as it was |
 | Process crash | a store dropped after the object write and before the index commit (and a real abort, through a debug-only hook) is repaired on the next open |
 | Crash mid-rebuild | a rebuild rolled back leaves the old index or none, never half of one |
-| Concurrency | several processes refreshing a stale, missing or damaged index at once agree, and each object is added once |
+| Concurrency | several processes refreshing a stale, missing or damaged index at once agree, and each object is added once; eight connections opening a new index file at once all succeed, in WAL mode, leaving no private file (PR 3a) |
 | Rebuild under an open connection | a rebuild, or a move to a new generation, while another connection reads: both answer what the full computation gives |
 | Damage | a file that isn't a database moves to a new generation; a schema version or ground mismatch rebuilds; SQLITE_BUSY falls back without a rebuild |
 | Value corruption | a byte changed in a row of each table fails that row's checksum on read, rebuilds the index, and the read's answer equals the full computation's (as `tests/snapshot.rs` does for the snapshot). The cases include an `agent` key, a `head` row, a `parent` and a `child` edge, a `shard` stamp, and each `meta` value: `schema_version`, ground, `file` (device and inode), `derived_stale`, `fs_clock`, `ids` and `key`. A row deleted with a clean stamp fails the full check |

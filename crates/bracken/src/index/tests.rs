@@ -551,6 +551,49 @@ fn concurrent_refreshes_agree_and_add_each_object_once() {
     }
 }
 
+/// Processes opening a new index file at once all get a working connection: the file is made in WAL mode
+/// and linked into place, instead of each switching it to WAL, which SQLite refuses without waiting.
+#[test]
+fn opening_a_new_index_file_at_once_never_fails() {
+    for round in 0..30 {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cache = std::fs::canonicalize(tmp.path()).expect("canonical");
+        let file = cache.join(file_name(1));
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (file, start) = (file.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut conn = open_db(&file, BUSY)?;
+                    // As every index write is: BEGIN IMMEDIATE, which waits for the lock.
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute_batch("CREATE TABLE IF NOT EXISTS t(x); INSERT INTO t VALUES (1);")?;
+                    tx.commit()?;
+                    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                    anyhow::Ok(mode)
+                })
+            })
+            .collect();
+        for h in handles {
+            let mode = h.join().expect("joined").unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+            assert_eq!(mode, "wal");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&cache)
+            .expect("listed")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "no private files left: {leftovers:?}");
+        assert_eq!(rows_at(&file, "SELECT count(*) FROM t"), 8);
+    }
+}
+
+fn rows_at(file: &Path, sql: &str) -> i64 {
+    open_db(file, BUSY).expect("opens").query_row(sql, [], |r| r.get(0)).expect("a count")
+}
+
 #[test]
 fn a_rebuild_under_an_open_reader_leaves_both_answering_right() {
     let tmp = tempfile::tempdir().expect("tmp");
