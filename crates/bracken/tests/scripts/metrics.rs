@@ -434,7 +434,9 @@ fn metrics_reviews_breaks_down_precision_and_overlap() {
     let out = run(&dir, "scripts/metrics", &["--reviews", "--all"]);
     let report = String::from_utf8(out.stdout).unwrap();
     assert!(out.status.success() && report.starts_with("Reviews, all time: findings 5 real / 2 rejected"), "{report}");
-    for part in ["by model: ", "gemini-4-neon 2 real / 1 rejected / 0 untriaged, precision 0.667", "dual-reviewed heads 5"] {
+    for part in
+        ["by model: ", "gemini-4-neon 2 real / 1 rejected / 0 untriaged, precision 0.667", "dual-reviewed heads 5"]
+    {
         assert!(report.contains(part), "lacks {part:?}: {report}");
     }
     assert_eq!(bk(&dir, &["log", "--json"]), before, "metrics --reviews wrote to the Ground");
