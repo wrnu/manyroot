@@ -600,7 +600,9 @@ mod macos_only {
         let on_results: Vec<&Value> = of("unknown_hint").map(|e| &e["agent"]).collect();
         assert_eq!(on_results, [&json!("agent-1")], "{mode}: one hint on a result");
         let hinted = mock.hinted.lock().expect("the hints").clone();
-        let whom: Vec<(usize, u32)> = hinted.iter().map(|(a, t, _)| (*a, *t)).collect();
+        // Concurrent agents record their hints in whatever order they run (decision `573a52910524`).
+        let mut whom: Vec<(usize, u32)> = hinted.iter().map(|(a, t, _)| (*a, *t)).collect();
+        whom.sort();
         assert_eq!(whom, [(1, 1), (2, 2)], "{mode}: agent-1's on its result, agent-2's opening its turn 2");
         for (_, _, hint) in &hinted {
             assert!(hint.starts_with("`mcp__experiment__give_up_item` isn't among your tools"), "{mode}: {hint}");
