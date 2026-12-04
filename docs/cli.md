@@ -77,6 +77,8 @@ bracken status --full                # per claim: what implements it, with passe
 # validator's latest fail counts for this). Ready isn't accepted: the fail counts until its author retracts it.
 bracken status --all                 # plus the claims nothing implements yet
 bracken intend $REQ --for 30m        # "I'm on this": shown in status and show until it ends
+bracken intend $REQ --renew --for 1h # extend your live intent on it, keeping its rank
+bracken status --contender alice --contender bob   # only their intents contend (see Intents)
 bracken conflicts                    # divergences and contradictions
 bracken findings $PR --json          # the merge gate's findings check for one claim: each finding linked to it,
                                      # untriaged, confirmed, deferred (with the task) or rejected, and which block
@@ -257,7 +259,8 @@ where it is needed, and `decision`, `gotcha`, `preference`, `reference` and `tas
 repeated, where the reserved `all` and `archive` combine with no other. `touches` (on `task`) is a footprint
 of 1 to 16 relative `/`-separated paths, at most 256 bytes, with no empty, `.`, `..` or `*` segment, or `*`
 alone. A `digest` needs `scope`, `of` and `count`, and is written with its `--depends-on` sources; nothing
-reads digests or footprints yet ([brief-and-intents.md](design/brief-and-intents.md)).
+reads digests yet, and footprints are only recorded, by `--attr` and `intend --touches`
+([brief-and-intents.md](design/brief-and-intents.md)).
 
 These are client checks: validity never looks at tags, so a contribution written another way stays valid.
 `show`, `log` and the other `--json` reads give a claim with any typed tag a `typed` field, `{"type", "data",
@@ -275,6 +278,43 @@ something that `implements` the contribution. Retracting that relation makes the
 A claim tagged `intent` without an expiry, or without a `refines` relation from its author, is an
 ordinary claim. Like every timestamp, the expiry is advisory: it's the author's clock, so readers
 treat it as a hint, not a lock.
+
+When several intents are live on one contribution, one **holds** it, by a rule every replica holding the
+same contributions computes alike, whatever order they arrived in, with no clock but expiry and no lock
+([brief-and-intents.md](design/brief-and-intents.md) 3.2):
+
+- **Contenders** are the live intents, less two filters that `status` and `show` take:
+  `--contender <agent>` (repeatable; without it anyone's intent contends, and the output says
+  `contenders: any author`), and `--max-for <duration>` (4h by default): an intent whose expiry is more
+  than that after the reader's clock is ignored.
+- **Root:** each contender ranks by its root. From the contender, the walk steps back along a
+  `supersedes` relation while its author wrote exactly one that stands, to an earlier intent of theirs,
+  a causal ancestor, that `refines` the same contribution, isn't retracted, and whose expiry is no
+  earlier than the later one's minus `--max-for` (only the two signed expiries; never the clock). The last
+  intent reached is the root. So a renewal keeps its rank, but an intent superseding one on another
+  contribution, a retracted one or a lapsed one ranks as itself.
+- **Earliest:** a contender whose root has another contender's root as a causal ancestor drops out: its
+  author intended after seeing someone else's intent.
+- **Winner:** of the rest, the one whose root has the smallest id.
+
+The two-step reservation: pull, then `intend` at once; wait 5 to 10 s, read again, and start if you won,
+or `retract` your intent if you lost. If the winner expires undelivered, the next contender wins, or
+with none left, the contribution is free again.
+
+`intend` takes `--for` (1h by default) up to `--max-for` (4h) minus a 5-minute margin for clock skew, so
+3h55m by default; beyond that it's refused, writing nothing. `--renew` writes a new intent that also
+`supersedes` your one live intent on the contribution, so it keeps that intent's rank; it is refused,
+writing nothing, if yours expired (by your clock) or was retracted, or you hold none or several: take it
+afresh with a plain `intend`, which ranks as a new contender. `--touches <footprint>` records
+`touches:<footprint>` on the intent, checked as the tag parser and `touches` on a task check it (see
+Typed claims). Bracken only compares footprints, and never reads a file they name.
+
+`show` prints each live intent with its marks: `[winner]`, `[ignored: not a contender]` or
+`[ignored: until beyond max-for]`, and `renews <root>` when it ranks by an intent it renewed; `status`
+lists them under `live intents:` the same way, after a `contenders:` line. In `--json` each intent has
+`root`, `winner` (true or false), `ignored` (the reason, or null) and `touches` (or null); `show --json`
+and each claim of `status --json` have `winner` (the winning intent's id, or null), and `show --json` and
+`status --json` have `contenders` (the `--contender` keys, or null for any author) and `max_for_ms`.
 
 ## Weave
 

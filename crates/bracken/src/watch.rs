@@ -501,7 +501,7 @@ fn newly_open(g: &Graph, seen: &HashSet<ContributionId>, triager: AgentId) -> Ve
 
 /// The work waiting for `me`'s pass, as `status --as` lists it under the default policy.
 fn waiting_for(g: &Graph, me: manyroot::AgentId) -> HashSet<ContributionId> {
-    let (rows, _) = status_rows(g, &Policy::default(), false, now_ms());
+    let (rows, _) = status_rows(g, &Policy::default(), &super::IntentRule::default(), false, now_ms());
     queue(g, &rows, Some(me)).for_your_pass.iter().map(|w| w.work.id()).collect()
 }
 

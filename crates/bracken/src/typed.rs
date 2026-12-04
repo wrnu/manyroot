@@ -321,6 +321,16 @@ fn words_fault(v: &str) -> Option<String> {
     }
 }
 
+/// Why `v` can't be a `touches:` footprint written as a tag, or `None`: the tag parser's rules (no comma,
+/// whitespace or control character, at most [`MAX_VALUE`] bytes) and then [`Kind::Footprint`]'s. The entries
+/// are only ever compared, never joined onto a path.
+pub fn touches_fault(v: &str) -> Option<String> {
+    if let Err(e) = parse(&format!("touches:{v}")) {
+        return Some(e);
+    }
+    footprint_fault(v).map(|e| format!("{}: {e}", shown(v)))
+}
+
 /// Why a footprint isn't one ([`Kind::Footprint`]), or `None`.
 fn footprint_fault(v: &str) -> Option<String> {
     if v.is_empty() || v.len() > MAX_VALUE {

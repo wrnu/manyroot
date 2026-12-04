@@ -31,7 +31,8 @@ use serde_json::{Map, Value, json};
 use crate::serve::{LINGER, linger_for, read_head_bytes, reason_phrase};
 use crate::wire::{Refused, Timed};
 use crate::{
-    CurrentView, Names, contribution_json, intent_json, intent_until, listing, live_intents, now_ms, show_json,
+    CurrentView, IntentRule, Names, contribution_json, intent_json, intent_until, listing, live_intents, now_ms,
+    show_json,
 };
 
 /// Every response's security headers. The CSP is the design's (section 1.7): nothing loads from
@@ -978,7 +979,7 @@ impl Viewer {
         let g = snap.graph();
         let id = resolve(g, prefix)?;
         let c = g.get(&id).expect("resolved ids exist");
-        let mut v = show_json(g, &snap.names, &self.policy, &snap.current, c, now_ms());
+        let mut v = show_json(g, &snap.names, &self.policy, &snap.current, c, now_ms(), &IntentRule::default());
         if let Some(text) = v["body"]["text"].as_str()
             && text.len() > TEXT_BYTES
         {
@@ -1536,7 +1537,7 @@ fn intents_json(snap: &Snapshot) -> Value {
         .iter()
         .filter(|id| !view.hidden.contains(id))
         .filter_map(|id| {
-            let live = live_intents(g, view, id, now);
+            let live = live_intents(g, view, id, now, &IntentRule::default());
             (!live.is_empty()).then(|| {
                 let intents: Vec<Value> = live.iter().map(|i| intent_json(g, &snap.names, i, now)).collect();
                 json!({"target": id, "intents": intents})
