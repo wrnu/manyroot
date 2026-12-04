@@ -154,7 +154,7 @@ fn agrees(dir: &Path, store: &Store) {
 }
 
 fn conn(dir: &Path) -> Connection {
-    open_db(&path(dir).expect("a path"), BUSY).expect("opens")
+    open_db(&path(dir).expect("a path"), BUSY, true).expect("opens")
 }
 
 fn rows(dir: &Path, sql: &str) -> i64 {
@@ -565,7 +565,7 @@ fn opening_a_new_index_file_at_once_never_fails() {
                 let (file, start) = (file.clone(), start.clone());
                 std::thread::spawn(move || {
                     start.wait();
-                    let mut conn = open_db(&file, BUSY)?;
+                    let mut conn = open_db(&file, BUSY, true)?;
                     // As every index write is: BEGIN IMMEDIATE, which waits for the lock.
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     tx.execute_batch("CREATE TABLE IF NOT EXISTS t(x); INSERT INTO t VALUES (1);")?;
@@ -591,7 +591,7 @@ fn opening_a_new_index_file_at_once_never_fails() {
 }
 
 fn rows_at(file: &Path, sql: &str) -> i64 {
-    open_db(file, BUSY).expect("opens").query_row(sql, [], |r| r.get(0)).expect("a count")
+    open_db(file, BUSY, true).expect("opens").query_row(sql, [], |r| r.get(0)).expect("a count")
 }
 
 #[test]
