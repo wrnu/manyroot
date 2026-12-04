@@ -89,7 +89,7 @@ pub fn grade_run(
         .transpose()?;
     let partial = Partial::create(&grades)?;
     let mut out = &partial.file;
-    let git = plan.mode == crate::git_project::NAME;
+    let git = crate::git_project::on_git(&plan.mode);
     let hub = if git { dir.join("hub").join("hub.git") } else { dir.join("hub").join(".bracken") };
     let git_binary = if git { Some(crate::driver::git_binary()?) } else { None };
     let (mut points, mut all_pass, mut errors) = (0, 0, 0);

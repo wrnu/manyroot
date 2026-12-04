@@ -158,21 +158,30 @@ fn each_worker_writes_only_its_own_store() {
     assert_eq!(before("b"), b0);
     assert_eq!(before("hub"), hub0);
 
-    // Sync carries bytes: the copy exports, the hub imports. Each writes only itself.
-    let a1 = before("a");
+    // Sync carries bytes: the copy exports, the hub imports. Each writes only itself. A copy's own export is a read,
+    // which may refresh its replica's derived cache (`.bracken/cache/`: the clock, the index's WAL) but nothing
+    // else of it; the hub's import then writes nothing at all to either copy (decision `573a52910524`).
+    let outside_cache = |n: &str| -> BTreeMap<PathBuf, (u64, SystemTime)> {
+        let cache = dir.path().join(n).join(".bracken").join("cache");
+        before(n).into_iter().filter(|(p, _)| !p.starts_with(&cache)).collect()
+    };
+    let a1 = outside_cache("a");
     let up = Worker::bytes(&a.ok(&request("export")).expect("export")).expect("bytes");
+    assert_eq!(outside_cache("a"), a1, "a's export changes nothing of a's but its cache");
+    let a2 = before("a");
     hub.ok(&Request { op: "import".into(), bytes: Some(hex::encode(&up)), ..Request::default() }).expect("import");
     assert_ne!(before("hub"), hub0);
-    assert_eq!(before("a"), a1);
+    assert_eq!(before("a"), a2, "the hub's import writes nothing to a, its cache included");
     assert_eq!(before("b"), b0);
 
-    // A copy refuses a bundle that isn't one, and stays as it was.
-    let b1 = before("b");
+    // A copy refuses a bundle that isn't one, and stays as it was but for its own derived cache, which opening its
+    // replica may refresh, as its export's does.
+    let b1 = outside_cache("b");
     assert!(
         b.ok(&Request { op: "import".into(), bytes: Some(hex::encode(b"gitdir: /etc")), ..Request::default() })
             .is_err()
     );
-    assert_eq!(before("b"), b1);
+    assert_eq!(outside_cache("b"), b1);
 }
 
 #[test]

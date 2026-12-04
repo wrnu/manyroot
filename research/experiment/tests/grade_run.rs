@@ -413,6 +413,71 @@ mod macos_only {
         }
     }
 
+    /// Git + Ground mode (task `976867d417b2`): the same run as git project mode's above, sandboxed, with every
+    /// agent's Ground calls each turn, graded alike: git's rule and roles in its plan, the same trees on main at
+    /// each checkpoint, and every agent's notes, evidence and relations at the hub's Ground, each signed by a run
+    /// agent's own key.
+    #[test]
+    fn a_git_ground_run_is_graded_after_it_ends() {
+        let Some(python) = pin() else { return };
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let root = std::fs::canonicalize(tmp.path()).expect("resolved");
+        let (project, store) = project_and_store(&root);
+        let name = bracken_experiment::git_ground::NAME;
+        let cfg = config_of(name, "agent-3", python, root.join("run"), 4, 2, &project, false, true);
+        let mock =
+            MockBackend { seed: 1, shim: Some(bin()), lockstep: true, integrator: Some(3), ..MockBackend::default() };
+        run(&cfg, &mock).expect("the run");
+        let log = std::fs::read_to_string(cfg.root.join("events.jsonl")).expect("the events");
+        assert!(!log.contains("\"turn_error\""), "no turn erred");
+        let events: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).expect("JSON")).collect();
+        let syncs: Vec<&Value> = events.iter().filter(|e| e["event"] == "sync").collect();
+        assert!(!syncs.is_empty() && syncs.iter().all(|e| e["data"]["ground"]["up"]["bytes"].is_u64()), "both halves");
+        for tool in
+            ["ground_news", "ground_brief", "ground_claim", "ground_evidence", "ground_relate", "ground_retract"]
+        {
+            // The event names a tool as the driver shows it: in backticks.
+            let shown = format!("`{tool}`");
+            assert!(
+                events.iter().any(|e| e["event"] == "tool_call" && e["data"]["tool"] == shown),
+                "{tool} was called"
+            );
+        }
+        let plan: Value =
+            serde_json::from_slice(&std::fs::read(cfg.root.join("plan.json")).expect("the plan")).expect("JSON");
+        assert_eq!((plan["mode"].clone(), plan["rules"][0][0].clone()), (json!(name), json!("git-integrator")));
+
+        let hub = cfg.root.join("hub/.bracken");
+        let out = std::process::Command::new(bracken())
+            .arg("--dir")
+            .arg(&hub)
+            .args(["log", "--json"])
+            .env_clear()
+            .output()
+            .expect("bracken");
+        let rows: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+        let rows = rows.as_array().expect("rows");
+        let kinds: std::collections::BTreeSet<&str> = rows.iter().filter_map(|r| r["kind"].as_str()).collect();
+        assert!(["claim", "evidence", "relation", "retract"].iter().all(|k| kinds.contains(k)), "{kinds:?}");
+        let authors: std::collections::BTreeSet<&str> = rows.iter().filter_map(|r| r["author"].as_str()).collect();
+        assert_eq!(authors.len(), 4, "each agent signs as itself");
+
+        let grades = root.join("git-ground.jsonl");
+        let summary =
+            bracken_experiment::grade_run::grade_run(&cfg.root, &store, &grades, &bracken(), None).expect("graded");
+        assert_eq!((summary.points, summary.errors), (3, 0), "{summary:?}");
+        let points: Vec<Value> = std::fs::read_to_string(&grades)
+            .expect("the grades")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("a JSON line"))
+            .collect();
+        for (k, p) in points.iter().enumerate() {
+            let turn = p["grade"]["groups"].as_array().expect("groups").iter().find(|g| g["index"] == 3).expect("3");
+            let outcomes = if k == 0 { json!(["error"]) } else { json!(["pass"]) };
+            assert_eq!(turn["outcomes"], outcomes, "agent 0's turn-2 branch is on main from checkpoint 2: {p}");
+        }
+    }
+
     /// A run holding its change back never releases it, and its plan says so: no change point, no held item's
     /// text among what agents are given. Graded, no point has the change.
     #[test]
@@ -535,7 +600,9 @@ mod macos_only {
         let on_results: Vec<&Value> = of("unknown_hint").map(|e| &e["agent"]).collect();
         assert_eq!(on_results, [&json!("agent-1")], "{mode}: one hint on a result");
         let hinted = mock.hinted.lock().expect("the hints").clone();
-        let whom: Vec<(usize, u32)> = hinted.iter().map(|(a, t, _)| (*a, *t)).collect();
+        // Concurrent agents record their hints in whatever order they run (decision `573a52910524`).
+        let mut whom: Vec<(usize, u32)> = hinted.iter().map(|(a, t, _)| (*a, *t)).collect();
+        whom.sort();
         assert_eq!(whom, [(1, 1), (2, 2)], "{mode}: agent-1's on its result, agent-2's opening its turn 2");
         for (_, _, hint) in &hinted {
             assert!(hint.starts_with("`mcp__experiment__give_up_item` isn't among your tools"), "{mode}: {hint}");

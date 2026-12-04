@@ -514,6 +514,9 @@ impl MockBackend {
         let shares = self.conflicts == Some(turn) && self.integrator.is_some_and(|n| n != agent);
         let shares = Sharing { shares, leaves: self.leaves_conflicts };
         if has("request_integration") {
+            if has("ground_claim") {
+                ground_turn(c, agent, turn)?;
+            }
             return git_project_turn(c, agent, turn, self.integrator, &noted, (breaks, mended), shares);
         }
         if has("propose") {
@@ -744,6 +747,40 @@ fn weave_turn(
     }
     c.tool("notes_write", json!({"text": format!("turn {turn}: wrote {module}{took}")}))?;
     c.tool("sync", json!({}))?;
+    Ok(())
+}
+
+/// The Ground's part of a git-ground turn, before its git work (task `976867d417b2`): reads what's new and a brief,
+/// retracts its own earlier note, checks and passes another agent's current note, and states its own, which
+/// refines the one it passed: every Ground tool, each turn, so a run shows each moves between agents with syncs.
+fn ground_turn(c: &mut Client, agent: usize, turn: u32) -> Result<(), String> {
+    c.tool("ground_news", json!({}))?;
+    if turn > 1 {
+        let brief = c.tool("ground_brief", json!({"of": ["note"], "level": "full"}))?;
+        if !brief["output"].as_str().is_some_and(|b| b.contains("== note ==")) {
+            return Err(format!("the brief has no notes: {brief}"));
+        }
+    }
+    let log = c.tool("ground_log", json!({"tag": "note", "current": true}))?;
+    let rows = log.as_array().cloned().ok_or_else(|| format!("ground_log isn't a list: {log}"))?;
+    let mine = format!("agent-{agent} ");
+    let statement = |r: &Value| r["body"]["statement"].as_str().unwrap_or_default().to_string();
+    for r in rows.iter().filter(|r| statement(r).starts_with(&mine)) {
+        c.tool("ground_retract", json!({"target": r["id"], "reason": format!("turn {turn}'s note replaces it")}))?;
+    }
+    let other = rows.iter().find(|r| !statement(r).starts_with(&mine)).map(|r| r["id"].clone());
+    if let Some(id) = &other {
+        c.tool("ground_show", json!({"id": id}))?;
+        let pass =
+            json!({"target": id, "verdict": "pass", "method": "read", "details": format!("agent-{agent} read it")});
+        c.tool("ground_evidence", pass)?;
+    }
+    let statement = format!("agent-{agent} works on its turn-{turn} module");
+    let written = c.tool("ground_claim", json!({"statement": statement, "tags": ["note"]}))?;
+    let id = written["output"].as_str().and_then(|o| o.lines().next()).ok_or_else(|| format!("no id: {written}"))?;
+    if let Some(to) = other {
+        c.tool("ground_relate", json!({"from": id, "kind": "refines", "to": to}))?;
+    }
     Ok(())
 }
 

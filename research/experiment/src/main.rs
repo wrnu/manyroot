@@ -74,12 +74,13 @@ enum Cmd {
     Run {
         #[arg(long)]
         dir: PathBuf,
-        #[arg(long, value_parser = ["bracken", "git", "crdt", "weave"])]
+        #[arg(long, value_parser = ["bracken", "git", "crdt", "weave", "git-ground"])]
         mode: String,
         #[arg(long, default_value_t = 10)]
         agents: usize,
         /// Weave or git mode: the evaluation project agents build, in place of the task (docs/design/eval-suite.md).
-        /// With git, the run is git project mode's: git and branches on a hub, in place of Weave.
+        /// With git, the run is git project mode's: git and branches on a hub, in place of Weave. git-ground
+        /// needs one: git project mode's, with a shared Ground beside git.
         #[arg(long)]
         project: Option<PathBuf>,
         /// A project run: the Python image to pin, by digest (`name@sha256:<hex>`), whose Python must be the
@@ -174,12 +175,13 @@ enum Cmd {
     MockRun {
         #[arg(long)]
         dir: PathBuf,
-        #[arg(long, default_value = "bracken", value_parser = ["bracken", "git", "crdt", "weave"])]
+        #[arg(long, default_value = "bracken", value_parser = ["bracken", "git", "crdt", "weave", "git-ground"])]
         mode: String,
         #[arg(long, default_value_t = 3)]
         agents: usize,
         /// Weave or git mode: the evaluation project agents build, in place of the task (docs/design/eval-suite.md).
-        /// With git, the run is git project mode's: git and branches on a hub, in place of Weave.
+        /// With git, the run is git project mode's: git and branches on a hub, in place of Weave. git-ground
+        /// needs one: git project mode's, with a shared Ground beside git.
         #[arg(long)]
         project: Option<PathBuf>,
         /// A project run: the Python image to pin, by digest (`name@sha256:<hex>`), whose Python must be the
