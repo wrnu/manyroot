@@ -247,7 +247,17 @@ naming the claim, and the rest can be written with `relate`.
 
 ```sh
 bracken claim "x.rs:3 drops the error" --type finding --attr severity=medium --attr label=confirmed --contradicts $PR
+bracken claim "<summary>" --type digest --attr scope=merge-gate --attr of=decision --attr count=2 \
+  --depends-on $D1 --depends-on $D2
+bracken claim "<task>" --type task --attr scope=weave+merge-gate --attr touches=crates/bracken/src+docs/cli.md
 ```
+
+A value holding several items joins them with `+`, as a tag holds one value per key. `scope` (on `digest`,
+where it is needed, and `decision`, `gotcha`, `preference`, `reference` and `task`) is 1 to 8 scopes, none
+repeated, where the reserved `all` and `archive` combine with no other. `touches` (on `task`) is a footprint
+of 1 to 16 relative `/`-separated paths, at most 256 bytes, with no empty, `.`, `..` or `*` segment, or `*`
+alone. A `digest` needs `scope`, `of` and `count`, and is written with its `--depends-on` sources; nothing
+reads digests or footprints yet ([brief-and-intents.md](design/brief-and-intents.md)).
 
 These are client checks: validity never looks at tags, so a contribution written another way stays valid.
 `show`, `log` and the other `--json` reads give a claim with any typed tag a `typed` field, `{"type", "data",
