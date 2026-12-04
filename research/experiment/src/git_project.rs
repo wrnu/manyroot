@@ -131,8 +131,14 @@ impl Mode for GitProjectMode {
     }
 
     fn open(&self, config: StoreConfig) -> Box<dyn Store> {
-        Box::new(GitProjectStore { git: GitStore::with_rule(config, TreeRule::Project) })
+        Box::new(GitProjectStore::new(config))
     }
+}
+
+/// Whether `mode` is git project mode or one built on it ([`crate::git_ground`]): git and branches on a
+/// project's tree, whose driver steps, roles, plan rule and grading are git project mode's.
+pub fn on_git(mode: &str) -> bool {
+    mode == NAME || mode == crate::git_ground::NAME
 }
 
 /// The mode a run of `mode` is, with a project or not: git with a project is git project mode, git and branches
@@ -300,6 +306,11 @@ pub struct GitProjectStore {
 }
 
 impl GitProjectStore {
+    /// A store of git project mode's, in `config`'s directory.
+    pub(crate) fn new(config: StoreConfig) -> GitProjectStore {
+        GitProjectStore { git: GitStore::with_rule(config, TreeRule::Project) }
+    }
+
     fn dir(&self) -> PathBuf {
         self.git.config.dir.clone()
     }

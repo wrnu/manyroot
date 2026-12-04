@@ -24,10 +24,11 @@ use crate::task::{Task, Version, change_tag};
 /// The media type of an implementation artifact.
 pub const MEDIA_TYPE: &str = "text/x-stacklib";
 /// Kinds a `log` may filter on.
-const KINDS: [&str; 5] = ["claim", "artifact", "relation", "evidence", "retraction"];
+pub(crate) const KINDS: [&str; 5] = ["claim", "artifact", "relation", "evidence", "retraction"];
 /// Relation kinds an agent may record.
-const RELATIONS: [&str; 7] = ["supports", "contradicts", "depends_on", "refines", "supersedes", "implements", "tests"];
-const VERDICTS: [&str; 2] = ["pass", "fail"];
+pub(crate) const RELATIONS: [&str; 7] =
+    ["supports", "contradicts", "depends_on", "refines", "supersedes", "implements", "tests"];
+pub(crate) const VERDICTS: [&str; 2] = ["pass", "fail"];
 /// The largest implementation artifact: a module of the most specs any module has, each this size, still fits.
 pub const MAX_ARTIFACT_BYTES: usize = 2000;
 /// The most of one `news` page, JSON-escaped as the driver sends it, by the backend's [`ResultLimit`]: under

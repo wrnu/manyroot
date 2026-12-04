@@ -658,7 +658,8 @@ impl<'a> Brief<'a> {
             out.push(listing::cap_line(terminal::printable(&line)));
         }
         for i in &t.intents {
-            let line = format!("  intent {} {} until {}", i.claim.id().short(), self.author(i.claim), i.until);
+            let marks = crate::intent_marks(i, &i.root.short());
+            let line = format!("  intent {} {} until {}{marks}", i.claim.id().short(), self.author(i.claim), i.until);
             out.push(terminal::printable(&line));
         }
         for (f, against, triage) in &t.findings {
@@ -851,7 +852,10 @@ impl<'a> Brief<'a> {
             let live: Vec<Value> = t
                 .intents
                 .iter()
-                .map(|i| json!({"id": i.claim.id(), "author": i.claim.author(), "until": i.until}))
+                .map(|i| {
+                    json!({"id": i.claim.id(), "author": i.claim.author(), "until": i.until, "root": i.root,
+                    "winner": i.winner})
+                })
                 .collect();
             let findings: Vec<Value> = t
                 .findings
@@ -1048,7 +1052,9 @@ fn task_part<'a>(
             }
         }
     }
-    let intents = crate::live_intents(g, view, &id, crate::now_ms());
+    // The default rule: any author contends, up to 4h out. `--contender` and `--max-for` here come with
+    // `bracken queue` (brief-and-intents.md PR 5).
+    let intents = crate::live_intents(g, view, &id, crate::now_ms(), &crate::IntentRule::default());
     TaskPart { c, implemented_by, intents, findings }
 }
 

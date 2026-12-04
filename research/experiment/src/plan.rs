@@ -287,7 +287,7 @@ impl Plan {
                             crate::weave_mode::integrator_rule(setting)
                         )
                     };
-                    let mut rules = if mode.name() == crate::git_project::NAME {
+                    let mut rules = if crate::git_project::on_git(mode.name()) {
                         let rule = format!(
                             "Task 6bd13d994a03: {} The hub makes an agent's own main its main only if that agent may \
                              update main and it is a fast-forward of the hub's main.",

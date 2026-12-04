@@ -19,6 +19,7 @@ pub fn section(mode: &str) -> Option<&'static str> {
         "crdt" => Some(include_str!("../prompts/crdt.md")),
         "weave" => Some(include_str!("../prompts/weave.md")),
         crate::git_project::NAME => Some(include_str!("../prompts/git-project.md")),
+        crate::git_ground::NAME => Some(include_str!("../prompts/git-ground.md")),
         _ => None,
     }
 }
@@ -44,7 +45,7 @@ pub fn system_prompt(mode: &str) -> Result<String, String> {
     let section = section(mode).ok_or_else(|| format!("no prompt for mode {mode}"))?;
     let base = match mode {
         "weave" => PROJECT_BASE.to_string(),
-        crate::git_project::NAME => git_project_base(),
+        crate::git_project::NAME | crate::git_ground::NAME => git_project_base(),
         _ => BASE.to_string(),
     };
     Ok(format!("{base}\n{section}"))
@@ -94,7 +95,7 @@ pub const GIT_BUILDER_ROLE: &str = "{integrator} is the run's one integrator: pu
 
 /// The integrator's and the builders' role sentences in `mode`.
 pub fn roles(mode: &str) -> (&'static str, &'static str) {
-    if mode == crate::git_project::NAME {
+    if crate::git_project::on_git(mode) {
         (GIT_INTEGRATOR_ROLE, GIT_BUILDER_ROLE)
     } else {
         (INTEGRATOR_ROLE, BUILDER_ROLE)
@@ -260,6 +261,22 @@ mod tests {
         }
     }
 
+    /// Git + Ground mode's prompt is git project mode's, word for word, then one paragraph on the shared record,
+    /// and its roles are git project mode's (task `976867d417b2`): the arms differ only by the Ground.
+    #[test]
+    fn git_ground_mode_reads_as_git_project_mode_and_its_shared_record() {
+        let git = system_prompt(crate::git_project::NAME).expect("a prompt");
+        let ground = system_prompt(crate::git_ground::NAME).expect("a prompt");
+        let extra = ground.strip_prefix(&git).expect("git project mode's prompt, whole, first");
+        assert_eq!(extra.trim().lines().count(), 1, "one paragraph: {extra}");
+        assert!(extra.contains("ground_news") && extra.contains("sync"), "{extra}");
+        assert_eq!(roles(crate::git_ground::NAME), roles(crate::git_project::NAME));
+        let tools = mode_named(crate::git_ground::NAME).expect("the mode").tools(Task::Phase1);
+        for t in tools.iter().filter(|t| t.name.starts_with("ground_")) {
+            assert!(extra.contains("ground_") && !t.description.contains("Bracken"), "{}", t.name);
+        }
+    }
+
     /// Both project modes' prompts say, in the same words, to take an item before working on it and never to work
     /// on another's; and in each mode the integrator is told it takes none and plays last, and builders that it
     /// plays after them (task `cb6a40559593`).
@@ -267,7 +284,7 @@ mod tests {
     fn both_project_modes_divide_the_work_alike() {
         let rule = "Before you work on an item, take it with take_item: the task's index shows who has taken each \
                     item, and you never work on an item another agent has taken.";
-        for mode in ["weave", crate::git_project::NAME] {
+        for mode in ["weave", crate::git_project::NAME, crate::git_ground::NAME] {
             assert_eq!(system_prompt(mode).expect("a prompt").matches(rule).count(), 1, "{mode}");
             let (integrator, builder) = roles(mode);
             assert!(integrator.contains("You take no items yourself."), "{mode}");
@@ -295,7 +312,7 @@ mod tests {
         let mut texts = vec![BASE.to_string(), PROJECT_BASE.to_string(), turn_message(1, 8, "agent-0")];
         texts.extend([git_project_base(), GIT_INTEGRATOR_ROLE.into(), GIT_BUILDER_ROLE.into()]);
         texts.extend([INTEGRATOR_ROLE.into(), BUILDER_ROLE.into()]);
-        for name in ["bracken", "git", "crdt", "weave", crate::git_project::NAME] {
+        for name in ["bracken", "git", "crdt", "weave", crate::git_project::NAME, crate::git_ground::NAME] {
             texts.push(section(name).expect("a section").to_string());
             let mode = mode_named(name).expect("a mode");
             texts.push(serde_json::to_string(&mode.tools(Task::Phase1)).expect("JSON"));

@@ -714,6 +714,50 @@ prompt is Weave's in git's words, and so are the role sentences.
   for both modes; it reads each tree out of the hub's repository, each file
   checked, nothing checked out by git.
 
+### Git + Ground mode
+
+The middle arm of the three-arm ledger eval (Git vs Git + Ground vs Weave,
+decision `5bacd1da24d0` item 2; task `976867d417b2`, design answer
+`928a49b6f598`): `run --mode git-ground --project <dir>` (and `mock-run`)
+runs git project mode unchanged, with a Bracken Ground beside git as the
+agents' shared record (`src/git_ground.rs`, recorded in the plan as mode
+`git-ground`). It needs a project. Everything git project mode has (its
+tools, word for word, the hub's rule on `main`, the integrator setting and
+role sentences, the plan's `git-integrator` rule, checkpoints and grading) is
+the same; the arms differ only by the Ground.
+
+- **The Ground:** each store keeps a replica under `.bracken/`, outside the
+  working tree the file tools reach. The hub's starts empty, with the
+  setter's identity, which signs nothing; each copy joins it and makes its own
+  identity, so every agent signs with its own key.
+- **Tools:** `ground_news`, `ground_log`, `ground_show`, `ground_claim`,
+  `ground_relate`, `ground_evidence` and `ground_retract` are Bracken mode's
+  tools under their own names, with Bracken mode's argument rules and command
+  plans (ids by 8 or more hex digits). `ground_brief` runs `bracken brief`
+  for the tags it is given (Bracken's default types if none), at most 12,000
+  bytes, with every author in the replica as an authority, since the hub keeps
+  only the run's agents'. No tool name is git project mode's.
+- **Sync:** git project mode's four transfers, then, only if they all
+  succeeded, one Bracken sync session for the Ground, relayed through the
+  driver as Bracken and Weave mode relay theirs (`SyncKind::TransfersAndSession`).
+  The hub serves it with `bracken serve --stdio`, with the run's agents' keys
+  as its allow list and each agent's quotas, deadline and byte budget. A git
+  half the hub refuses moves nothing of the Ground; a Ground half that fails
+  after the git half was kept fails the sync, and the next sync moves what it
+  didn't. The sync's event logs the Ground's bytes and digests under `ground`.
+- **Setup:** the hub's export is one frame, a fixed header, the git bundle's
+  length, the git bundle and the Ground bundle. A copy refuses anything else,
+  checks the git part as git project mode does, joins the Ground part only if
+  Bracken's checks pass, and refuses a Ground that already holds a
+  contribution: before any agent writes, the hub's holds none.
+- **Isolation:** git's is git project mode's. bracken runs from its absolute
+  path with a cleared environment, in the store's own directory; a worker
+  reaches the hub's replica or another copy's only through the session the
+  driver relays, and the hub keeps nothing signed by a key outside the run's,
+  nor anything built on such a contribution.
+- **Prompt:** git project mode's, word for word, then one paragraph on the
+  shared record (`prompts/git-ground.md`).
+
 ### Dividing the work and the integrator's last turn
 
 Stage 3 (task `cb6a40559593`), the same in both project modes, so the
