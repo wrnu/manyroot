@@ -121,26 +121,55 @@ bracken claim "<summary text>" --type digest \
     `preference`, `reference`, or any other);
   - `count`, required: a `Count`, how many sources it summarises;
   - written with at least one `depends_on` relation, in the same call.
-- **Sources** are the `depends_on` targets that its author wrote. Those are
-  exactly the relations that count for `follow_changes` at the digest
-  (acceptance-follows-changes.md, The rule). So the sources are the digest's
-  dependency closure, and a source being superseded by its author, or
-  retracted, makes the digest `needs_recheck`. A source's own dependencies
-  count too, by its author's relations, so changes are followed
-  transitively.
-- **Served only when accepted.** A digest is used under
-  the brief's policy (`--validator`, `--min-passes`), with `follow_changes`
+- **Sources** are the targets of the digest's *source relations*: the
+  current (not retracted) `depends_on` relations from the digest that its
+  author wrote. Those are exactly the relations that count for
+  `follow_changes` at the digest (acceptance-follows-changes.md, The rule).
+  So a source being superseded by its author, or retracted, makes the
+  digest `needs_recheck`. A source's own dependencies count too, by its
+  author's relations, so changes are followed transitively.
+- **Sources are bound to the passes** (finding `9d23123a29c8`).
+  `follow_changes` treats only supersessions and retractions of nodes as
+  changes, not a relation added or retracted later. So without this rule,
+  the author could add or drop sources after validation, alone. A counted
+  pass **covers** the digest's sources if both of these are causal
+  ancestors of the pass:
+  - every current source relation;
+  - the retraction of every source relation the author has retracted.
+
+  So the validator saw the source set exactly as it stands. A digest is
+  *validated* only if at least `min_passes` of its counted passes cover its
+  sources. Otherwise the brief prints `UNVALIDATED digest <id>: sources
+  changed after its passes`, which the budget can't drop, uses neither its
+  text nor its scoping, and leaves its sources uncovered. The check is
+  `Graph::is_ancestor` per pair of pass and relation, in `crates/bracken`.
+  A digest has tens of relations and a pass or two, so this is cheap.
+  `count` must also equal the number of sources of type `of`.
+- **Served only when validated and accepted.** A digest is used under the
+  brief's policy (`--validator`, `--min-passes`), with `follow_changes`
   forced on. The author's own evidence never counts (`Policy::counts`). A
-  digest that is pending, rejected, `needs_recheck`, superseded or retracted
-  is never served as a summary.
+  digest that is pending, rejected, `needs_recheck`, superseded, retracted
+  or not covered by its passes is never served as a summary.
+- **No validators, no digests** (finding `bb4201434f3e`). Without
+  `--validator`, `Policy::default()` counts any author but the digest's
+  own, so a stranger with two keys could validate a digest. A brief given
+  no `--validator` therefore uses no digests, for serving or for scoping,
+  as `--no-digests` does. Its header says `digests off: no --validator
+  given`.
 - **What a validator checks** (evidence method `digest check`):
   - every source is cited;
   - the text says nothing its sources don't;
   - nothing binding in a source is left out;
   - `count` matches the sources;
-  - each source is of type `of`.
+  - each source is of type `of`;
+  - each source applies to the digest's scopes, and only to them, since
+    the digest moves a legacy item out of every other scope's brief
+    (finding `57e254ee9db6`);
+  - for an `archive` digest, each source no longer binds anyone.
 
-  A pass is a judgment, so it's the validator's name on the line.
+  A pass is a judgment, so it's the validator's name on the line. It
+  attests to the summary and to the scoping alike: passing a digest
+  re-scopes its sources.
 - **Who validates, for this team** (decision `85c683e6bd88`):
   `--validator manager --min-passes 1` for digests a builder or gardener
   writes. Briefs pass `--validator manager --validator reviewer
@@ -175,9 +204,10 @@ supersede them. Scope is therefore read from **who covers what**, never by
 rewriting an item. An item's **effective scopes** are:
 
 1. its own `scope:` attribute, if it has one; otherwise
-2. the scopes of every *validated* digest whose sources include it. A
-   validated digest is current, of type `of` matching the item's type, and
-   `accepted` or `needs_recheck` under the brief's policy. A `needs_recheck`
+2. the scopes of every *validated* digest whose sources include it. That
+   is a digest that is current, of type `of` matching the item's type,
+   `accepted` or `needs_recheck` under the brief's policy (which needs a
+   `--validator`), and covered by its passes (section 2.2). A `needs_recheck`
    digest still classifies, because its scoping was validated and only its
    text is in doubt. Otherwise
 3. `all`.
@@ -198,6 +228,15 @@ fallback shows more, never less.
   would land in every brief as an uncovered raw item. Digests of those types
   cover only items from these authors. This is research C's `authority`
   decision mode (R1), as a flag until rulebooks exist (layers.md Phase 5).
+- **With no `--authority`**, there is no default author. Authority-type
+  items from every author are listed, but at `ids` level only, whatever
+  `--level` says, and the header says `authority: none given, decision and
+  preference shown as ids`. No stranger's text reaches the reader unasked.
+  Prompt injection needs a `show`, which is today's exposure. With
+  `--authority`, only the named authors' text is printed. `gotcha` and
+  `reference` aren't authority types: anyone's text is printed, as `log`
+  prints it today. `--authority` is the way to narrow them too, by giving
+  `--of` only the authority types.
 
 ### 2.4 The algorithm
 
@@ -232,7 +271,9 @@ Defaults: `--of decision --of gotcha --of preference --of reference`;
         current replacements of the changed sources at `full` (from
         `Assessment::changes`: each supersession's live replacement, or
         `retracted <id>`), then its unchanged sources at `summary`.
-      - *unvalidated* (anything else): ignored, so its sources are
+      - *unvalidated*: accepted, but not covered by its passes, so an
+        `UNVALIDATED` line (section 2.2) and its sources uncovered.
+      - anything else (pending, rejected): ignored, so its sources are
         uncovered.
    2. **Uncovered items:** current items of type `T`, with an author
       allowed by `--authority` for authority types, and an effective scope
@@ -258,7 +299,12 @@ which is a prefix of `full` (the whole statement). The date is the item's
 
 **Budget**, in bytes of output, counted as the brief is written, in this
 order:
-- The header, the task, every STALE line and the footer always print.
+- The header, the task, every STALE and UNVALIDATED line and the footer
+  always print.
+- What a STALE line expands (the changed sources' replacements at `full`,
+  then the unchanged sources at `summary`) counts against the budget like
+  any item. It falls to `ids` lines, then is omitted, and the footer
+  counts it under its type.
 - Served digests print in full while they fit, then fall to their
   `ids` line.
 - Uncovered items print at `--level` while they fit, then at `ids`.
@@ -302,11 +348,14 @@ bounded by the digests a brief touches, which is tens.
 | Threat or failure | What stops it |
 |---|---|
 | A poisoned digest: an author summarises falsely, or covers a binding item and leaves it out | Never served without `min_passes` counted passes from the brief's validators, never the author's own. `count` must equal its `of`-typed sources, or it isn't served. `--no-digests` reads everything raw. |
+| Sources swapped after validation: the author adds a `depends_on` to a current decision, or retracts one, so an accepted digest re-scopes or archives it | A pass counts for a digest only if every current source relation, and every retraction of one, is its causal ancestor. A later change leaves the digest UNVALIDATED: no text, no scoping, its sources raw (finding `9d23123a29c8`). |
+| No validator given, so any second key validates | Digests are off without `--validator`, and the header says so (finding `bb4201434f3e`). |
+| A faithful digest that scopes a binding item wrongly | The validator checks that every source applies to the digest's scopes, and for `archive` that none still binds. A pass attests to the scoping (finding `57e254ee9db6`). |
 | A stale digest served as current | Served only when its status is `accepted` under `follow_changes`, which is forced on. `needs_recheck` withholds the text and prints a STALE line, which the budget can't drop. |
 | A new item a digest predates | Not in the digest's sources, so it's uncovered and printed raw. |
 | A digest update in flight (the new version still pending) | The old one is superseded and the new one is unvalidated, so all their sources print raw. |
 | Hiding items by scope | Only a *validated* digest classifies a legacy item. `archive` needs a validated `archive` digest, and archived items are still counted with a way to list them. An author can scope only their own new items. |
-| A stranger's `decision` or `preference` | `--authority` filters authority types by author. |
+| A stranger's `decision` or `preference` | `--authority` filters authority types by author. Without it, they print as ids only. |
 | Prompt injection in a digest or an item | It's data, labelled with its id, author and validation status. The brief never executes or follows it. Validators read sources before passing (the same exposure as `show` today). |
 | A third party's `depends_on` from someone else's digest | It doesn't count for `follow_changes` (only the digest author's relations do), and isn't a source. |
 | Clock skew | Only intent liveness reads the clock. Acceptance, staleness and order use causal order. |
@@ -344,10 +393,21 @@ Part B is for self-serve queues: the eval suite, research/experiment, and
 **The winner rule** applies to a target `T` at the reader's heads:
 
 - **Contenders:** the live intents on `T` (today's definition: current,
-  unexpired, `refines` by its own author, not delivered). Each is
-  identified by its **root**, the first intent in its author's
-  `supersedes` chain, so renewing an intent (section 3.4) doesn't change
-  its rank.
+  unexpired, `refines` by its own author, not delivered). Two filters from
+  section 3.5 apply: an author outside `--contender`, if given, and an
+  `until:` beyond `--max-for`, drop out.
+- **Root:** each contender is identified by its root, so renewing an
+  intent (section 3.4) doesn't change its rank. The root walk starts at
+  the contender and steps back along a `supersedes` relation only while
+  the earlier intent:
+  - is by the same author, who also wrote the `supersedes` relation;
+  - is an intent (`intent_until` holds);
+  - `refines` the same target `T`, by a relation of its author.
+
+  The root is the last intent reached. An intent that supersedes anything
+  else, such as an old intent on another task, is its own root (finding
+  `a6c9ba0b164a`). Otherwise an ancient intent elsewhere would become an
+  ancestor of every honest root, and its author would win outright.
 - **Earliest:** drop any contender whose root has another contender's root
   as a causal ancestor. Its author intended after seeing someone else's
   intent, and so came second.
@@ -373,7 +433,8 @@ shows.
 until it's small, and so win ties. Intents are advisory and visible. A
 grinder wins only ties it is in, and its intents are on the record. The
 alternatives (hashing the id with the task, or a seed) are just as
-grindable by the writer. This is accepted as a known risk.
+grindable by the writer. This is accepted as a known risk, bounded as
+section 3.5 says.
 
 ### 3.3 `touches:` footprints
 
@@ -430,7 +491,33 @@ bracken intend <task> --touches crates/bracken/src+docs
 - **Old Grounds:** an intent without `touches:` or renewal reads as today.
   `status` keeps listing every live intent, and marks the winner.
 
-### 3.5 What `bracken queue` shows
+### 3.5 Hostile and squatting intents
+
+Intents are advisory. They steer cooperating agents and never block a
+write. But a queue that agents serve themselves from is worth squatting,
+so `queue` takes two filters, which `status`, `show` and `brief` take too:
+
+- `--contender <agent>` (repeatable): only these authors' intents
+  contend. Without it, every author's intent does, as today, and the
+  header says `contenders: any author`. On a self-serve queue, the
+  launcher passes its agents, which is the role that research C's
+  rulebooks would hold later.
+- `--max-for <duration>` (default `4h`): an intent whose `until:` is more
+  than this after the reader's clock is ignored as a contender. `intend`
+  refuses a `--for` beyond it, so honest intents always count. A
+  long-lived squat therefore holds nothing, and holding a task means
+  renewing it in the open.
+
+| Threat | What bounds it |
+|---|---|
+| Squatting with a long `until:` (up to year 9999 today) | `--max-for` ignores it. |
+| Squatting every ready task with short intents | `--contender` limits who counts. The intents are signed and on the record. The manager can supersede a task to reset it. |
+| A stranger on a public Ground contends | `--contender`. Without it, the header says that anyone's intent counts. |
+| Ranking by an old intent on another task | The root walk stays on `T` (section 3.2). |
+| Stale parents: an intent written on old heads, so that it is concurrent with every honest intent, then ground to a small id, wins outright, not only a tie | Possible for any listed contender: causality can't tell a deliberately stale writer from a slow one. It is bounded by `--contender` (only trusted agents), visible (the queue lists every contender, and the late one shows as `contested: winner changed`) and costs the attacker nothing it could keep: its intent expires within `--max-for`. Where contenders aren't trusted, intents are advice only, and the manager assigns work, as this team does today. |
+| Never yielding after losing | Nothing forces a retraction. The loser's intent still loses by the rule, so the queue names the right winner, and the loser's later `implements` is a duplicate on the record. |
+
+### 3.6 What `bracken queue` shows
 
 `queue` implements agents.md's work queue: open, taken, blocked, ready. It
 adds footprint contention. A current task is:
@@ -455,8 +542,8 @@ advice: it never blocks an `intend`.
 |---|---|---|---|
 | **1** (this) | This design, and its docs/README.md row | docs; security | merged with the measurements and this plan |
 | **2** | `typed.rs`: the `digest` shape; `scope` (`Kind::Words`, several scopes joined by `+`) on decision, gotcha, preference, reference and task; `Kind::Footprint` and `touches` on task. docs/cli.md and development.md's shape list | CLI; security | shape tests: a digest without `depends_on` or `count` is refused; a repeated scope, or `all` or `archive` with another, is refused; footprint syntax and the limit of 16 |
-| **3** | `bracken brief` (new `crates/bracken/src/brief.rs`), text and `--json`. docs/cli.md *Briefs* | CLI; security | tests on throwaway Grounds: an author-only pass isn't served; a stale digest is withheld and its changes expanded; a new item is shown raw; an `archive` digest hides only when validated; a stranger's decision is filtered by `--authority`; budget degradation never drops a STALE line or an unlisted omission; the same heads give the same bytes. Timed on a Ground copy: p50 under 400 ms |
-| **4** | Intents: the winner rule in `live_intents`; `intend --touches` and `--renew`; `status` and `show` mark the winner | CLI; security | tests: concurrent intents give the same winner on two replicas with different arrival order; a causally later intent loses; a renewal keeps its rank; expiry hands the task back |
+| **3** | `bracken brief` (new `crates/bracken/src/brief.rs`), text and `--json`. docs/cli.md *Briefs* | CLI; security | tests on throwaway Grounds: an author-only pass isn't served; with no `--validator`, digests are off and the header says so; a source relation added or retracted after the pass leaves the digest UNVALIDATED, with no text, no scoping and its sources raw, archive included; without `--authority`, decisions print as ids only; a stale digest is withheld and its changes expanded; a new item is shown raw; an `archive` digest hides only when validated; a stranger's decision is filtered by `--authority`; budget degradation never drops a STALE line or an unlisted omission; the same heads give the same bytes. Timed on a Ground copy: p50 under 400 ms |
+| **4** | Intents: the winner rule in `live_intents`; `intend --touches` and `--renew`; `--contender` and `--max-for` (and `intend` refusing a `--for` beyond it); `status` and `show` mark the winner | CLI; security | tests: concurrent intents give the same winner on two replicas with different arrival order; a causally later intent loses; a renewal keeps its rank; an intent superseding an old intent on another task is its own root and doesn't win outright; an `until:` beyond `--max-for` and a non-`--contender` author are ignored; expiry hands the task back |
 | **5** | `bracken queue`: states, footprint overlap, `--task`, `--json` | CLI; security | tests for each state and overlap, segment-prefix but not string-prefix; an agents.md row |
 | **6** | Seeding (Ground writes, no code): a digester writes digests of decisions and gotchas by scope (an `archive` one for the Forge era); the manager passes them, or `reviewer` passes the manager's own. Then an `experiment` claim: the builder brief's start-of-task reads become `scripts/bk brief --task <id> --scope <s> --authority manager --validator <v>` | process experiment (AGENTS.md §6) | the metrics below |
 
@@ -494,4 +581,4 @@ manager's decision `85c683e6bd88` (2026-12-03), and this doc follows it:
 3. **Scopes:** the vocabulary `weave`, `ground`, `merge-gate`, `eval`,
    `view`, `protocol` and `process`, plus the reserved `all` and `archive`.
    An item may take several scopes, joined by `+` (section 2.2).
-4. **`bracken queue`:** its own command, with `--json` (section 3.5).
+4. **`bracken queue`:** its own command, with `--json` (section 3.6).
