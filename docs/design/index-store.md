@@ -792,6 +792,39 @@ From [layers.md](layers.md) Phase 3:
 
 Each PR reports those numbers.
 
+**PR 3b, served reads.** Whole-process wall time, release build, p50 / p95 in
+ms, on this shared Mac under load (load average 20–30 at 15.9k, 50–80 at 1M).
+The 15.9k Ground is a copy of this repository's (20 runs each). The 1M Ground is
+`benches/ground`'s `--synthetic 1000000 --mib 200`, 761 MiB of objects (15 runs
+each). The full path is the same binary with the index unusable, as today's reads
+are. The PR's description has the full table.
+
+| Read | 15.9k served | 15.9k full path | 1M served |
+|---|---|---|---|
+| `heads` | 8.8 / 16.5 | 141 / 149 | 18.4 / 31.7 |
+| `log --tag decision --current --limit 50` | 18.4 / 21.7 | 155 / 172 | 37.5 / 54.3 |
+| `log --author <a> --limit 50` | 15.1 / 26.7 | 157 / 196 | 37.3 / 62.4 |
+| `log --current --limit 50` | 27.4 / 33.5 | 133 / 184 | 46.6 / 52.1 |
+| `log --kind evidence --limit 50 --json` | 18.6 / 23.9 | 132 / 144 | 43.5 / 55.1 |
+| `log --since <date> --limit 50` | 18.9 / 22.7 | 135 / 145 | 136.7 / 157.9 |
+| `log --kind evidence --current --limit 50` | | | 202.3 / 410.5 |
+| `log --author <a> --current --limit 50` | | | 61.8 / 88.2 |
+| `show <id>` | 15.2 / 19.5 | 142 / 152 | 19.9 / 23.0 |
+| `show <id> --json` | 14.2 / 15.9 | 145 / 341 | 22.8 / 33.7 |
+
+At 1M the full path takes 14–20 s for a read (`accepted` 16.0 s, `conflicts`
+13.9 s in the same run). Three forms miss 50 ms at 1M, each on the count of rows
+`--limit` leaves out, which has no index to use:
+
+- `--since <date>` scans `ts_key` (no index on it);
+- `--kind` with `--current` subtracts the hidden rows of that kind, a join of 126k
+  `hidden` rows to `obj`;
+- `--author` with `--current` does the same.
+
+An index on `obj(ts_key)`, and the kind and author carried in `hidden`, would
+take them under 50 ms. That is a schema version 3, proposed as a follow-up and
+not made here. Equality on every gate run is PR 3c's check.
+
 ## 10. Review findings
 
 | Finding | Handled in |

@@ -649,29 +649,71 @@ impl Reader {
             args.push(super::ts_key(ms).into());
             conds.push(format!("o.ts_key >= ?{}", args.len()));
         }
-        // A tag drives the query from its own rows, which are few beside the whole log.
-        let from = match &q.tag {
-            Some(t) => {
-                args.push(t.clone().into());
-                conds.push(format!("t.tag = ?{}", args.len()));
-                "tag t JOIN obj o ON o.seq = t.seq"
-            }
-            None => "obj o",
+        let tag = q.tag.as_ref().map(|t| {
+            args.push(t.clone().into());
+            format!("?{}", args.len())
+        });
+        let count = |from: &str, conds: &[String]| -> Result<i64> {
+            let filter = if conds.is_empty() { String::new() } else { format!("WHERE {}", conds.join(" AND ")) };
+            let sql = format!("SELECT count(*) FROM {from} {filter}");
+            Ok(self.conn.query_row(&sql, rusqlite::params_from_iter(args.iter()), |r| r.get(0))?)
         };
-        if q.current {
-            conds.push("NOT EXISTS (SELECT 1 FROM hidden h WHERE h.seq = o.seq)".into());
+        // The count, from the tag's own rows when it is the only filter, and with --current, the rows
+        // admitted less those hidden: the hidden set is a fraction of the log, so counting it is cheaper
+        // than asking of every row whether it's hidden.
+        let mut total;
+        let tag_rows;
+        match &tag {
+            Some(t) if conds.is_empty() => {
+                let by_tag = [format!("t.tag = {t}")];
+                tag_rows = count("tag t", &by_tag)?;
+                total = tag_rows;
+                if q.current {
+                    total -= count("tag t JOIN hidden h ON h.seq = t.seq", &by_tag)?;
+                }
+            }
+            _ => {
+                let mut all = conds.clone();
+                let from = match &tag {
+                    Some(t) => {
+                        all.push(format!("t.tag = {t}"));
+                        "tag t JOIN obj o ON o.seq = t.seq"
+                    }
+                    None => "obj o",
+                };
+                total = count(from, &all)?;
+                tag_rows = total;
+                if q.current {
+                    total -= if all.is_empty() {
+                        count("hidden h", &all)?
+                    } else {
+                        count(&format!("{from} JOIN hidden h ON h.seq = o.seq"), &all)?
+                    };
+                }
+            }
         }
-        let filter = if conds.is_empty() { String::new() } else { format!("WHERE {}", conds.join(" AND ")) };
-        let total: i64 = self.conn.query_row(
-            &format!("SELECT count(*) FROM {from} {filter}"),
-            rusqlite::params_from_iter(args.iter()),
-            |r| r.get(0),
-        )?;
         let total = usize::try_from(total).map_err(|_| Damaged("obj"))?;
         let shown = q.limit.map_or(total, |n| n.min(total));
         if shown > max_rows {
             return Ok(None);
         }
+        // The rows: a tag on few rows drives the query from them; one on many is asked of each row, newest
+        // first, until enough are found.
+        if q.current {
+            conds.push("NOT EXISTS (SELECT 1 FROM hidden h WHERE h.seq = o.seq)".into());
+        }
+        let from = match &tag {
+            Some(t) if tag_rows > 1000 => {
+                conds.push(format!("EXISTS (SELECT 1 FROM tag t WHERE t.tag = {t} AND t.seq = o.seq)"));
+                "obj o"
+            }
+            Some(t) => {
+                conds.push(format!("t.tag = {t}"));
+                "tag t JOIN obj o ON o.seq = t.seq"
+            }
+            None => "obj o",
+        };
+        let filter = if conds.is_empty() { String::new() } else { format!("WHERE {}", conds.join(" AND ")) };
         let columns = OBJ_COLUMNS.split(", ").map(|c| format!("o.{c}")).collect::<Vec<_>>().join(", ");
         let sql = format!("SELECT {columns} FROM {from} {filter} ORDER BY o.pos DESC LIMIT {shown}");
         let mut st = self.conn.prepare(&sql)?;
