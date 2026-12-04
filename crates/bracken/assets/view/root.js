@@ -28,6 +28,12 @@
   let then = null; // when replayed: the life as told by the response of the stop shown
   let at = -1; // the stop shown, or -1 for now
   const past = new Map(); // as_of cursor -> response
+  let artifactDetail = null; // /api/contribution/<id> for an artifact, fetched once per id
+  let artifactDetailId = null;
+  let artifactDetailFailed = false;
+  let previewOpen = false;
+  let focusPreview = false;
+  let previewToggleBtn = null;
 
   async function api(path) {
     const r = await fetch(path, { headers: { Accept: "application/json" } });
@@ -107,9 +113,89 @@
       return hint(`This replica can't show that claim: ${e.message}`);
     }
     at = -1;
+    artifactDetail = null;
+    artifactDetailId = null;
+    artifactDetailFailed = false;
+    previewOpen = false;
+    focusPreview = false;
     rebuild();
     render(current, true);
     drawTrack();
+    if (current.claim.kind === "artifact") loadArtifactDetail(id);
+  }
+
+  async function loadArtifactDetail(wantId) {
+    try {
+      const detail = await api(`/api/contribution/${wantId}`);
+      if (id !== wantId) return;
+      artifactDetail = detail;
+      artifactDetailId = wantId;
+      artifactDetailFailed = false;
+    } catch (_) {
+      if (id !== wantId) return;
+      artifactDetail = null;
+      artifactDetailId = wantId;
+      artifactDetailFailed = true;
+    }
+    renderStory();
+  }
+
+  function formatSize(bytes) {
+    if (bytes < 1024) return `${bytes.toLocaleString("en")} ${bytes === 1 ? "byte" : "bytes"}`;
+    const units = ["KiB", "MiB", "GiB"];
+    let n = bytes, u = -1;
+    while (n >= 1024 && u < units.length - 1) (n /= 1024), u++;
+    return `${n.toFixed(1)} ${units[u]} (${bytes.toLocaleString("en")} bytes)`;
+  }
+
+  function artifactPreviewItem() {
+    previewToggleBtn = null;
+    if (!current || current.claim.kind !== "artifact") return null;
+    const c = artifactDetailId === id ? artifactDetail : null;
+    const body = c && c.body ? c.body : current.claim.body;
+    const meta = [];
+    if (body && body.media_type) meta.push(B.shown(body.media_type));
+    if (body && typeof body.size === "number") meta.push(meta.length ? ` · ${formatSize(body.size)}` : formatSize(body.size));
+    const metaEl = meta.length ? B.h("p", { class: "artifact-preview-meta num" }, meta) : null;
+    if (artifactDetailFailed && artifactDetailId === id) {
+      return B.h("li", { class: "artifact-preview-item" }, metaEl, B.h("p", { class: "preview-note" }, "Content preview unavailable."));
+    }
+    if (!c || !c.body) {
+      return B.h("li", { class: "artifact-preview-item" }, metaEl, B.h("p", { class: "preview-note" }, "Reading artifact content…"));
+    }
+    const text = c.body.text;
+    if (text === null || text === undefined) {
+      return B.h("li", { class: "artifact-preview-item" }, metaEl, B.h("p", { class: "preview-note" }, "Binary content — preview unavailable (use bracken cat)."));
+    }
+    if (text.length === 0) {
+      return B.h("li", { class: "artifact-preview-item" }, metaEl, B.h("p", { class: "preview-note" }, "Empty artifact (0 bytes)."));
+    }
+    const toggle = B.h(
+      "button",
+      {
+        type: "button",
+        class: "preview-toggle",
+        "aria-pressed": String(previewOpen),
+        on: {
+          click: () => {
+            previewOpen = !previewOpen;
+            focusPreview = true;
+            renderStory();
+          },
+        },
+      },
+      previewOpen ? "Hide content" : "Show content"
+    );
+    previewToggleBtn = toggle;
+    if (!previewOpen) return B.h("li", { class: "artifact-preview-item" }, metaEl, toggle);
+    return B.h(
+      "li",
+      { class: "artifact-preview-item" },
+      metaEl,
+      toggle,
+      B.h("div", { class: "artifact-preview" }, B.shown(text)),
+      c.body.text_truncated ? B.h("p", { class: "preview-note" }, "Truncated at 64 KiB (use bracken cat for full content).") : null
+    );
   }
 
   async function loadGround() {
@@ -117,7 +203,7 @@
     minPasses = ground.policy.min_passes;
     agentIndex.clear();
     ground.agents.forEach((a, i) => agentIndex.set(a.agent, i));
-    B.text($("ground-name"), ground.name);
+    $("ground-name").replaceChildren(...B.shown(ground.name));
   }
 
   function rebuild() {
@@ -421,15 +507,12 @@
   // ---- The title and the story ----
   function renderTitle(r, status) {
     const c = r.claim;
-    const rawLine = String(c.body.statement || c.body.name || "").split(/\r\n|[\n\r\u0085\u2028\u2029]/)[0];
-    const chars = Array.from(rawLine);
-    const titleLine = chars.length > 240 ? chars.slice(0, 239).join("") + "…" : rawLine;
-    $("statement").replaceChildren(...B.shown(titleLine));
+    $("statement").replaceChildren(...B.shownLine(c.body.statement || c.body.name || "", 240));
     const tags = c.body.tags && c.body.tags.length ? c.body.tags : [];
     $("byline").replaceChildren(
       ...[
-        B.bdi(nameOf(c.author, c.author_name)),
-        tags.map((t, k) => [k ? ", " : " · ", B.bdi(t)]),
+        B.bdi(B.shown(nameOf(c.author, c.author_name))),
+        tags.map((t, k) => [k ? ", " : " · ", B.bdi(B.shown(t))]),
         ` · written ${B.day(c.timestamp_ms)} ${B.clock(c.timestamp_ms)} UTC, their clock · ${c.id.slice(0, 12)}`,
       ].flat(Infinity)
     );
@@ -460,19 +543,28 @@
   function renderStory() {
     // Now: the whole life as it stands. Replayed: the life as the stop's own response tells it, then what
     // came after, faded, saying only what happened (how it stands now would be a later status).
+    const preview = artifactPreviewItem();
     const line = (e, cls, later) =>
       B.h(
         "li",
         { class: cls },
         B.h("span", { class: "when num" }, B.clock(e.t)),
         B.knotIcon(shapeOf(e), lookOf(e, later), 16),
-        B.h("span", { class: "what" }, B.h("span", { class: "sc" }, B.bdi(e.who), " "), later ? e.plain || e.what : e.what, e.text ? [" ", B.h("span", { class: "statement" }, B.firstLine(e.text, 70))] : null)
+        B.h("span", { class: "what" }, B.h("span", { class: "sc" }, B.bdi(B.shown(e.who)), " "), B.shown(later ? e.plain || e.what : e.what), e.text ? [" ", B.h("span", { class: "statement" }, B.shownLine(e.text, 70))] : null)
       );
-    if (!then) return $("story").replaceChildren(...life.map((e) => line(e, null, false)));
-    const here = stops[at].ids[0];
-    const told = new Set(then.flatMap((e) => e.ids));
-    const after = life.slice(life.indexOf(stops[at]) + 1).filter((e) => !e.ids.some((x) => told.has(x)));
-    $("story").replaceChildren(...then.map((e) => line(e, e.ids[0] === here ? "step-now" : null, false)), ...after.map((e) => line(e, "later", true)));
+    const items = !then
+      ? life.map((e) => line(e, null, false))
+      : (() => {
+          const here = stops[at].ids[0];
+          const told = new Set(then.flatMap((e) => e.ids));
+          const after = life.slice(life.indexOf(stops[at]) + 1).filter((e) => !e.ids.some((x) => told.has(x)));
+          return [...then.map((e) => line(e, e.ids[0] === here ? "step-now" : null, false)), ...after.map((e) => line(e, "later", true))];
+        })();
+    $("story").replaceChildren(...(preview ? [preview] : []), ...items);
+    if (focusPreview) {
+      focusPreview = false;
+      if (previewToggleBtn && previewToggleBtn.focus) previewToggleBtn.focus();
+    }
   }
 
   // ---- Replay: the life's track, and the scrubber ----
