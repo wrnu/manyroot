@@ -5,8 +5,11 @@
 > (decision `f294933b4244`, answer `76aa001b623d`). This note is PR 1 of task
 > `7d140f132b1a`, which builds Phase 3 of [layers.md](layers.md) (owner decision
 > `817afe6653a8`, item 2). The measurements are in note `799ce5d903e9`. PR 2 adds the
-> index as a cache behind the existing read API. PR 3 serves reads from it.
-> Rounds 2 and 3 revised sections 3–8 for the review findings (section 10).
+> index as a cache behind the existing read API. PR 3 serves reads from it, in
+> three parts (decision `684eeb79d3fb`): 3a measured the write path's options;
+> 3b serves `log`, `heads` and `show` from the index (section 5, Served reads);
+> 3c adds the gate check. Rounds 2 and 3 revised sections 3–8 for the review
+> findings (section 10).
 
 ## 1. What it is
 
@@ -278,7 +281,9 @@ incrementally is Phase 4 (research B R2).
     hidden), CPU time p50 of 20 interleaved runs against the pinned binary: a
     read costs 2–6 ms more (about 250 ms either way, the full open), and a
     `claim` 26 ms more (258 against 232 ms). Recomputing both whole cost 69 ms.
-- PR 3 decides hidden-ness per answered row, by `HiddenOne`'s rule over `ref`.
+- A served read (PR 3b) reads `hidden` for the rows it answers. It serves only
+  while `derived_stale` is 0, when `hidden` is `CurrentView`'s set for exactly
+  what the index holds.
 
 ## 5. Freshness after a git pull (G5)
 
@@ -419,6 +424,56 @@ files, and the clock-step check never needs a read-only form.
 There is no git hook. Clones, checkpoints, other tools and older binaries are all
 caught the same way.
 
+**Served reads** (PR 3b, decision `684eeb79d3fb`). `heads`, `show` (except with
+`--follow-changes`) and `log` (except with `--open` or `--since <cursor>`;
+`--since <date>` is served) are answered from the index without opening the
+store, when it can answer. `findings`, `status`, `batch` and every other read
+keep the full path. A served read:
+
+1. Opens the index only if its file is already there, under a `cache/` this
+   process can write. Making one is the full path's.
+2. Takes *T* and the shards' stamps first, as above. The full check's pass
+   takes the stamps alone: it writes nothing, `cache/clock` included.
+3. Reads, in one read transaction, `meta`: this schema version, the ground in
+   `ground.json` (read and checked as an open reads it), this file's device and
+   inode, `derived_stale` 0, and no clock step back. Then the shard rows, as in
+   step 3. Without a trusted clock every shard is dirty, but the full check's
+   pass judges the stamps a refresh with a clock recorded.
+4. Lists `objects/` with `Store::open`'s own checks, through
+   `Store::list_objects_at` in `crates/manyroot`, which shares the open's code.
+   It lists the files of every dirty shard, of every shard absent when statted,
+   and of every directory that isn't a shard's lowercase name. Every file must be
+   a regular one named by its own id, in a shard, and each listed shard must hold
+   exactly the ids the index holds for it. Clean shards are taken from the index.
+5. Answers in that transaction. Every row used is checked against its `ck` and
+   against the query that asked for it. The printed rows' objects are read as an
+   open reads them, refused unless the content's id is the file's, and checked
+   against their rows (kind, author, time). The answer is the same page the
+   full path builds, printed through the same functions, so the bytes are the
+   full path's.
+
+Anything it can't answer for certain goes to the full path, which answers and
+refreshes the index: no index, another version, ground or file, stale derived
+tables, a clock step back, any listing that differs from the index or that the
+full open would refuse, any row or object that disagrees, any user error (an
+unknown name, a prefix that matches no id or several, a bad date), and a `log`
+printing more than 1,000 rows, where reading one object per row is slower than
+the full open's snapshot. A damaged row sets the index aside: `meta`'s ground is
+deleted, so the full path's refresh rebuilds it in place. A file SQLite calls
+corrupt gets the next generation, as section 6 says.
+
+`log`'s count of rows left out by `--limit` is SQLite's count. Rows that aren't
+printed aren't checked, the residual of section 6, Integrity checks.
+
+**What a served read records.** A dirty shard whose listing matched the index has
+its stamp recorded, under step 6's rules: more than 2 s older than *T*, its
+directory synced first, and `fs_clock` recorded with it. That happens in a short
+`BEGIN IMMEDIATE` transaction after the answer, waiting at most 50 ms for the
+lock. It first checks that `meta`'s `ids` digest and file are still what the read
+saw. After a write leaves its shard without a row, the next read lists that shard
+(0.07 ms at 15k, 5 ms at 1M), and the reads after it don't. The record is best
+effort, and the full check never makes it.
+
 ## 6. Writes, crashes, rebuilds and concurrency
 
 **Order.** A write follows three steps:
@@ -472,7 +527,9 @@ the index, on two more boxes: main 1,217 and 433, the head 1,264 and 456, A
 place in its box's order moves it more than either option does (one box
 slowed at every run), A was slower than the head on three boxes of four,
 and B's gain is within the noise. The head is within the 20% target, so the
-write order stays, and 3b revisits B only as part of serving reads.
+write order stays. 3b adds no refresh to any command. A served read records the
+stamps of the dirty shards it listed and found as the index has them (section 5,
+Served reads), which is all of B a read needs.
 
 A single `syncfs` per commit on Linux in place of per-path fsyncs was measured
 no faster, and isn't pursued.
@@ -656,6 +713,15 @@ repository by ground-guards guard 1, but not in other repositories.
   The comparison covers every table (objects, parents, children, heads, tags,
   references, relations by `from`, hidden) and the order (`pos` against
   `topo_order()`). A disagreement fails the command, and nothing is written.
+- For a read the index serves (section 5, Served reads), the full check also
+  runs the served read, against the index as it is, writing nothing, then the
+  full path. It prints the full path's bytes. If the index answered, its bytes
+  must be the same, text and `--json` alike, or the command fails. So does a
+  served read that fails where the full path doesn't. Both run in one process
+  with one clock, so an intent's age reads the same in each. If `objects/`
+  changes while they run (any shard's stamp moves), the two may rightly differ,
+  and aren't compared. An index that isn't fresh, which the full check never
+  refreshes, doesn't answer, and then only the full path runs.
   - A replica with no index yet, or one whose `cache/` this process can't
     write, has only the in-memory comparison: there is no index of its own to
     check, and the full check never creates one.
@@ -677,9 +743,9 @@ There is no migration step.
   and freshness (section 5) catches the objects it writes.
 - The first open of an existing Ground with the new binary builds the index. At
   14k that takes about 0.1 s on top of today's full open.
-- In PR 3, printing a row's statement or payload still reads its object file:
-  about 145 µs per file warm, so about 7 ms for 50 rows. The section 2 timings
-  leave that out.
+- A served read (PR 3b) still reads each printed row's object file: about
+  145 µs per file warm, so about 7 ms for 50 rows. The section 2 timings leave
+  that out; section 9's include it.
 
 Each property maps to a test, in PR 2 unless marked PR 3:
 
@@ -689,7 +755,7 @@ Each property maps to a test, in PR 2 unless marked PR 3:
 | Order across replicas | two replicas with concurrent work, pulled both ways: `pos` equals `topo_order()` on both; a pull that interleaves rewrites only the suffix; a new root recomputes all; an id already indexed is inserted once |
 | Freshness: an object with no index update | an object written through `Store` alone (an older binary) is found |
 | Freshness: removal | a head object deleted; a shard removed whole while unrecorded: both rebuild |
-| Freshness: open's checks | matched to `Store::open` case by case: a stray file or symlinked shard in `objects/` refuses; an empty non-hex or uppercase directory is accepted and a file in one refuses; a link, directory, FIFO or misnamed file in a shard refuses (PR 3, when freshness lists) |
+| Freshness: open's checks | matched to `Store::open` case by case: a stray file or symlinked shard in `objects/` refuses; an empty non-hex or uppercase directory is accepted and a file in one refuses; a link, directory, FIFO or misnamed file in a shard refuses (PR 3b: a served read's listing falls back, and the full path refuses) |
 | T before any listing | an object written between the store's listing and the stamps would be recorded clean if stats came after the listing; with *T* and the stats first, the next open finds it |
 | Freshness durability | objects found by freshness have their files and shard directories fsynced before the commit (counted through a test hook) |
 | Racy window | a shard written within 2 s of *T* isn't recorded; a write after the listing in the same tick is found |
@@ -712,6 +778,10 @@ Each property maps to a test, in PR 2 unless marked PR 3:
 | Foreign file | a linked index file is never written through; a copied or checked-out index (another inode) is rebuilt |
 | Found objects are checked | a forged or orphan object arriving by freshness refuses the open as `Store::open_trusting_with` does (PR 3) |
 | serve | objects serve imports are found by the next open (PR 2); serve's own commit indexes them before any other command opens the replica (PR 3a) |
+| Served reads print the full path's bytes | on generated Grounds with every relation kind, supersessions by authors and by others, retractions of retractions, and live, expired and delivered intents: every form of `heads`, `log` (`--kind`, `--tag`, `--author`, `--current`, `--limit`, `--compact`, `--full`, `--json`, `--since <date>`, personal to a caller or not) and `show` (sampled, every intent's target, custom policies) is served, and under the full check compared byte for byte; after new work through `Store` alone it isn't served until a refresh; after a CLI write it is (PR 3b) |
+| Served reads fall back | reads outside the set; errors the full path words; a stray file, a file outside a shard, a misnamed object or a link in a shard; a deleted object; a `log` past its row limit: none served, each answered as the full path answers (PR 3b) |
+| Damage on a served read | a damaged `tag` row: the full check fails; a read falls back with the full path's answer and sets the index aside; the next read is served from the rebuilt index (PR 3b) |
+| A served read records, the full check doesn't | after a write and the margin, the full check's pass records no stamp and leaves `cache/clock` alone; a served read records every shard; a write leaves its shard dirty again (PR 3b) |
 
 ## 9. Exit metric
 
@@ -721,6 +791,39 @@ From [layers.md](layers.md) Phase 3:
 - reads under 50 ms at 14k and on a synthetic 1M Ground.
 
 Each PR reports those numbers.
+
+**PR 3b, served reads.** Whole-process wall time, release build, p50 / p95 in
+ms, on this shared Mac under load (load average 20–30 at 15.9k, 50–80 at 1M).
+The 15.9k Ground is a copy of this repository's (20 runs each). The 1M Ground is
+`benches/ground`'s `--synthetic 1000000 --mib 200`, 761 MiB of objects (15 runs
+each). The full path is the same binary with the index unusable, as today's reads
+are. The PR's description has the full table.
+
+| Read | 15.9k served | 15.9k full path | 1M served |
+|---|---|---|---|
+| `heads` | 8.8 / 16.5 | 141 / 149 | 18.4 / 31.7 |
+| `log --tag decision --current --limit 50` | 18.4 / 21.7 | 155 / 172 | 37.5 / 54.3 |
+| `log --author <a> --limit 50` | 15.1 / 26.7 | 157 / 196 | 37.3 / 62.4 |
+| `log --current --limit 50` | 27.4 / 33.5 | 133 / 184 | 46.6 / 52.1 |
+| `log --kind evidence --limit 50 --json` | 18.6 / 23.9 | 132 / 144 | 43.5 / 55.1 |
+| `log --since <date> --limit 50` | 18.9 / 22.7 | 135 / 145 | 136.7 / 157.9 |
+| `log --kind evidence --current --limit 50` | | | 202.3 / 410.5 |
+| `log --author <a> --current --limit 50` | | | 61.8 / 88.2 |
+| `show <id>` | 15.2 / 19.5 | 142 / 152 | 19.9 / 23.0 |
+| `show <id> --json` | 14.2 / 15.9 | 145 / 341 | 22.8 / 33.7 |
+
+At 1M the full path takes 14–20 s for a read (`accepted` 16.0 s, `conflicts`
+13.9 s in the same run). Three forms miss 50 ms at 1M, each on the count of rows
+`--limit` leaves out, which has no index to use:
+
+- `--since <date>` scans `ts_key` (no index on it);
+- `--kind` with `--current` subtracts the hidden rows of that kind, a join of 126k
+  `hidden` rows to `obj`;
+- `--author` with `--current` does the same.
+
+An index on `obj(ts_key)`, and the kind and author carried in `hidden`, would
+take them under 50 ms. That is a schema version 3, proposed as a follow-up and
+not made here. Equality on every gate run is PR 3c's check.
 
 ## 10. Review findings
 

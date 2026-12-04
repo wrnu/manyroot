@@ -75,8 +75,7 @@ pub struct Intent<'a> {
 }
 
 /// The live intents on `target`, oldest first, each marked with its root and whether it contends, and the
-/// winner marked (section 3.2): of the contenders, those whose root has no other contender's root as a causal
-/// ancestor, and of those, the one whose root has the smallest id.
+/// winner marked ([`rank`]).
 pub fn live_intents<'a>(
     g: &'a Graph,
     view: &impl Hidden,
@@ -84,7 +83,7 @@ pub fn live_intents<'a>(
     now: u64,
     rule: &IntentRule,
 ) -> Vec<Intent<'a>> {
-    let mut intents: Vec<Intent> = refines_to(g, target)
+    let mut intents: Vec<Intent> = relations_to(g, target, RelationKind::Refines)
         .filter(|(r, _)| !view.is_hidden(&r.id()))
         .filter_map(|(r, from)| {
             // Current already: a relation that refers to a hidden (retracted, superseded) claim is hidden too.
@@ -98,45 +97,92 @@ pub fn live_intents<'a>(
             let delivered = relations_to(g, target, RelationKind::Implements).any(|(d, _)| {
                 d.author() == claim.author() && !g.is_retracted(&d.id()) && !g.is_ancestor(&d.id(), &claim.id())
             });
-            if until_ms <= now || delivered {
-                return None;
-            }
-            let ignored = if rule.contenders.as_ref().is_some_and(|c| !c.contains(&claim.author())) {
-                Some(Ignored::NotAContender)
-            } else if until_ms > now.saturating_add(rule.max_for_ms) {
-                Some(Ignored::BeyondMaxFor)
-            } else {
-                None
-            };
-            let root = root(g, target, claim, rule.max_for_ms);
-            Some(Intent { claim, until: until.to_owned(), until_ms, ignored, root, winner: false })
+            (until_ms > now && !delivered).then(|| Intent::new(claim, until.to_owned(), until_ms))
         })
         .collect();
     intents.sort_by_key(|i| (i.claim.content().timestamp_ms, i.claim.id()));
     intents.dedup_by_key(|i| i.claim.id());
-    let contending: Vec<usize> = (0..intents.len()).filter(|&i| intents[i].ignored.is_none()).collect();
-    // Earliest: no other contender's root is a causal ancestor of its root. Then the smallest root wins,
-    // and of two renewals of one root, the smaller id.
-    let winner = contending
-        .iter()
-        .filter(|&&i| {
-            let mine = intents[i].root;
-            !contending.iter().any(|&j| intents[j].root != mine && g.is_ancestor(&intents[j].root, &mine))
-        })
-        .min_by_key(|&&i| (intents[i].root, intents[i].claim.id()))
-        .copied();
-    if let Some(w) = winner {
-        intents[w].winner = true;
-    }
+    rank(&mut intents, target, now, rule, g).expect("reading the graph in memory can't fail");
     intents
 }
 
-/// The `refines` relations to `target`, each with the contribution it is from.
-fn refines_to<'a, 'b>(
-    g: &'a Graph,
-    target: &'b ContributionId,
-) -> impl Iterator<Item = (&'a Contribution, ContributionId)> + use<'a, 'b> {
-    relations_to(g, target, RelationKind::Refines)
+impl<'a> Intent<'a> {
+    /// A live intent, not yet ranked: its own root, contending, not the winner.
+    pub fn new(claim: &'a Contribution, until: String, until_ms: u64) -> Intent<'a> {
+        Intent { claim, until, until_ms, ignored: None, root: claim.id(), winner: false }
+    }
+}
+
+/// What the winner rule reads besides the intents themselves: the graph in memory, or the index, for a
+/// `show` it serves, whose reads can fail.
+pub trait IntentFacts {
+    fn contribution(&self, id: &ContributionId) -> anyhow::Result<Option<Contribution>>;
+    /// Everything that refers to `id`.
+    fn referrers(&self, id: &ContributionId) -> anyhow::Result<Vec<Contribution>>;
+    fn is_retracted(&self, id: &ContributionId) -> anyhow::Result<bool>;
+    /// Whether `a` is a strict causal ancestor of `b`.
+    fn is_ancestor(&self, a: &ContributionId, b: &ContributionId) -> anyhow::Result<bool>;
+}
+
+impl IntentFacts for Graph {
+    fn contribution(&self, id: &ContributionId) -> anyhow::Result<Option<Contribution>> {
+        Ok(self.get(id).cloned())
+    }
+
+    fn referrers(&self, id: &ContributionId) -> anyhow::Result<Vec<Contribution>> {
+        Ok(Graph::referrers(self, id).cloned().collect())
+    }
+
+    fn is_retracted(&self, id: &ContributionId) -> anyhow::Result<bool> {
+        Ok(Graph::is_retracted(self, id))
+    }
+
+    fn is_ancestor(&self, a: &ContributionId, b: &ContributionId) -> anyhow::Result<bool> {
+        Ok(Graph::is_ancestor(self, a, b))
+    }
+}
+
+/// Marks the live intents on `target` (section 3.2): why each doesn't contend, if it doesn't (`--contender`,
+/// `--max-for`), its [`root`], and the winner: of the contenders, those whose root has no other contender's
+/// root as a causal ancestor, and of those, the one whose root has the smallest id (of two renewals of one
+/// root, the smaller id).
+pub fn rank<F: IntentFacts + ?Sized>(
+    intents: &mut [Intent],
+    target: &ContributionId,
+    now: u64,
+    rule: &IntentRule,
+    f: &F,
+) -> anyhow::Result<()> {
+    for i in intents.iter_mut() {
+        i.ignored = if rule.contenders.as_ref().is_some_and(|c| !c.contains(&i.claim.author())) {
+            Some(Ignored::NotAContender)
+        } else if i.until_ms > now.saturating_add(rule.max_for_ms) {
+            Some(Ignored::BeyondMaxFor)
+        } else {
+            None
+        };
+        i.root = root(f, target, i.claim, rule.max_for_ms)?;
+        i.winner = false;
+    }
+    let contending: Vec<usize> = (0..intents.len()).filter(|&i| intents[i].ignored.is_none()).collect();
+    let mut earliest = Vec::new();
+    for &i in &contending {
+        let mine = intents[i].root;
+        let mut later = false;
+        for &j in &contending {
+            if intents[j].root != mine && f.is_ancestor(&intents[j].root, &mine)? {
+                later = true;
+                break;
+            }
+        }
+        if !later {
+            earliest.push(i);
+        }
+    }
+    if let Some(&w) = earliest.iter().min_by_key(|&&i| (intents[i].root, intents[i].claim.id())) {
+        intents[w].winner = true;
+    }
+    Ok(())
 }
 
 /// The relations of `kind` to `target`, each with the contribution it is from.
@@ -163,37 +209,59 @@ fn relations_to<'a, 'b>(
 /// Otherwise the intent it is at is the root. So an intent superseding anything else, such as an old intent
 /// on another task, or one that had been retracted or had expired, ranks as itself and can't inherit an
 /// old rank (findings `fcf4b9482290` and `a6c9ba0b164a`).
-pub fn root(g: &Graph, target: &ContributionId, intent: &Contribution, max_for_ms: u64) -> ContributionId {
+pub fn root<F: IntentFacts + ?Sized>(
+    f: &F,
+    target: &ContributionId,
+    intent: &Contribution,
+    max_for_ms: u64,
+) -> anyhow::Result<ContributionId> {
     let author = intent.author();
-    let mut at = intent;
+    let mut at = intent.clone();
     let mut seen = HashSet::from([at.id()]);
-    while let Some((_, at_until)) = intent_until(at) {
-        let mut earlier: Vec<ContributionId> = g
-            .referrers(&at.id())
-            .filter(|r| r.author() == author && !g.is_retracted(&r.id()))
-            .filter_map(|r| match r.body() {
-                Body::Relation { from, kind: RelationKind::Supersedes, to, .. } if *from == at.id() => Some(*to),
-                _ => None,
-            })
-            .collect();
+    while let Some((_, at_until)) = intent_until(&at) {
+        let mut earlier: Vec<ContributionId> = Vec::new();
+        for r in f.referrers(&at.id())? {
+            if let Body::Relation { from, kind: RelationKind::Supersedes, to, .. } = r.body()
+                && *from == at.id()
+                && r.author() == author
+                && !f.is_retracted(&r.id())?
+            {
+                earlier.push(*to);
+            }
+        }
         earlier.sort();
         earlier.dedup();
         let [e] = earlier[..] else { break };
-        let Some(e) = g.get(&e) else { break };
-        let renews = e.author() == author
-            && !seen.contains(&e.id())
-            && !g.is_retracted(&e.id())
-            && g.is_ancestor(&e.id(), &at.id())
-            && intent_until(e).is_some_and(|(_, until)| until >= at_until.saturating_sub(max_for_ms))
-            && refines_to(g, target)
-                .any(|(r, from)| from == e.id() && r.author() == author && !g.is_retracted(&r.id()));
-        if !renews {
+        let Some(e) = f.contribution(&e)? else { break };
+        let live_then = intent_until(&e).is_some_and(|(_, until)| until >= at_until.saturating_sub(max_for_ms));
+        if e.author() != author
+            || seen.contains(&e.id())
+            || !live_then
+            || f.is_retracted(&e.id())?
+            || !f.is_ancestor(&e.id(), &at.id())?
+            || !refines_by(f, &e, target)?
+        {
             break;
         }
         seen.insert(e.id());
         at = e;
     }
-    at.id()
+    Ok(at.id())
+}
+
+/// Whether `intent` refines `target` by a relation of its author's that stands.
+fn refines_by<F: IntentFacts + ?Sized>(f: &F, intent: &Contribution, target: &ContributionId) -> anyhow::Result<bool> {
+    for r in f.referrers(&intent.id())? {
+        if let Body::Relation { from, kind: RelationKind::Refines, to, .. } = r.body()
+            && *from == intent.id()
+            && to == target
+            && r.author() == intent.author()
+            && !f.is_retracted(&r.id())?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An intent claim's expiry, as written and in milliseconds since the Unix epoch: `None` unless `c`

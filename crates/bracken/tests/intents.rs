@@ -31,6 +31,30 @@ fn bracken_fails(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stderr).unwrap()
 }
 
+/// `show`, text and `--json`, served from the index and compared byte for byte with the full open's, whose
+/// winner, roots and marks it must reproduce (docs/design/index-store.md, Served reads).
+fn served_matches_full(dir: &Path, target: &str, extra: &[&str]) {
+    for json in [false, true] {
+        let mut args = vec!["show", target];
+        args.extend_from_slice(extra);
+        if json {
+            args.push("--json");
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_bracken"))
+            .args(&args)
+            .current_dir(dir)
+            .env_remove("BRACKEN_DIR")
+            .env_remove("BRACKEN_AGENT")
+            .env("BRACKEN_FULL_CHECK", "1")
+            .env("BRACKEN_TEST_SERVED", "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        assert!(err.contains("read compared"), "{args:?} wasn't served and compared: {err}");
+    }
+}
+
 fn json(dir: &Path, args: &[&str]) -> Value {
     serde_json::from_str(&bracken(dir, args)).unwrap()
 }
@@ -193,6 +217,7 @@ fn a_renewal_keeps_its_rank() {
     let again = first(bracken(dir, &["intend", &task, "--renew", "--as", "alice"]));
     assert_eq!(intent(&intents(dir, &task, &[]), &again)["root"], alice.as_str());
     assert_eq!(winner(dir, &task, &[]), Some(again));
+    served_matches_full(dir, &task, &[]);
     // bob renewing keeps bob's rank, which is still second.
     let bob2 = first(bracken(dir, &["intend", &task, "--renew", "--as", "bob"]));
     assert_eq!(intent(&intents(dir, &task, &[]), &bob2)["root"], bob.as_str());
@@ -239,6 +264,8 @@ fn a_supersession_off_the_task_of_a_retracted_or_of_a_stale_intent_is_its_own_ro
     let wide = ["--max-for", "8h"];
     assert_eq!(intent(&intents(dir, &task, &wide), &late)["root"], lapsed.as_str());
     assert_eq!(winner(dir, &task, &wide), Some(late.clone()));
+    served_matches_full(dir, &task, &[]);
+    served_matches_full(dir, &task, &wide);
 }
 
 /// `--renew` refuses, writing nothing, when the author's intent on the task has expired by the writer's
@@ -334,6 +361,8 @@ fn an_until_beyond_max_for_and_a_non_contender_are_ignored() {
     let row = status["claims"].as_array().unwrap().iter().find(|c| c["claim"]["id"] == task.as_str()).unwrap();
     assert_eq!(row["winner"], alice.as_str());
     assert!(bracken(dir, &["status", "--contender", "bob"]).contains("contenders: bob\n"));
+    served_matches_full(dir, &task, &[]);
+    served_matches_full(dir, &task, &only_bob);
     // An unknown contender is an error, as an unknown validator is.
     assert!(!bracken_fails(dir, &["show", &task, "--contender", "nobody"]).is_empty());
 }

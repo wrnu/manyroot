@@ -36,6 +36,20 @@ The classes and the risky ones are defined in [development.md](development.md). 
 
 **After merging PR 3a of task 7d140f132b1a** (index schema version 2, serve's index commit, and a new index file made in WAL mode; decision `684eeb79d3fb`): no protocol or format change, and no migration step. Upgrade the pinned binary right after the merge, since crates/bracken changed. Schema version 2 adds one SQLite index, so the first command with the new binary builds `.bracken/cache/index-v2-1.sqlite` beside the version 1 file, a one-off of about a tenth of a second at today's 15k contributions. An older binary, the team server's included, keeps using `index-v1-*`; once none runs against the Ground, delete `.bracken/cache/index-v1-*` (its `-wal` and `-shm` included) with no `bracken` command running. A new index file is now made under a private name beginning with `.` and linked into place; a crash in between can leave such a file in `cache/`, which nothing reads and which is safe to delete. `bracken serve` now indexes what it imports.
 
+**After merging PR 3b of task 7d140f132b1a** (reads served from the index; decision `684eeb79d3fb`):
+no protocol or format change, no schema change, and no migration step. Upgrade the pinned binary right
+after the merge, since crates/bracken changed. `heads`, `show` (unless `--follow-changes`) and `log`
+(unless `--open` or `--since <cursor>`) are then answered from `.bracken/cache/index-v2-*.sqlite` when
+it's fresh: about 10–30 ms on the main Ground, against about 140 ms. Everything else reads as before.
+crates/manyroot gains read-only helpers (`Store::agents_at`, `ground_info_at`, `read_object_at`,
+`list_objects_at`) and is otherwise unchanged. With `BRACKEN_FULL_CHECK` such a read runs both ways
+and fails if the bytes differ, so `scripts/merge`, `scripts/verify-seq` and `scripts/ground-guards`
+compare the two on every read they make. A served read writes `cache/clock` and may record shard stamps
+in the index, as every read already did. If a served read ever looks wrong, `BRACKEN_FULL_CHECK=1` on the
+same command shows the full path's answer and says where the two differ; deleting
+`.bracken/cache/index-*` (with no `bracken` command running) sends every read to the full path until
+the next command rebuilds it.
+
 ## Needs the owner's go
 
 Only these need the owner's own approval, which the owner signs with `scripts/owner-approve` in a terminal (AGENTS.md, section 1; task `9b65c13e9d66`, owner decision `c8bbb2886be3`):

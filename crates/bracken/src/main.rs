@@ -46,6 +46,7 @@ macro_rules! println {
 }
 
 // Declared after `println!`, so the modules use it too.
+mod served;
 mod watch;
 mod weave;
 
@@ -690,8 +691,31 @@ fn run(cli: Cli) -> Result<ExitCode> {
             view::serve(s, first, policy, &view::Bind { ips: bind, port, names: hosts }, runs.as_deref())?;
         }
         command => {
-            let s = snapshot::Refreshing::open(&ground_dir(cli.dir.as_deref())?, snapshot::Refresh::Yes)?;
-            return run_in_store(s, cli.agent.as_deref(), command);
+            let dir = ground_dir(cli.dir.as_deref())?;
+            let agent = cli.agent.as_deref();
+            // log, show and heads from the index when it can answer (docs/design/index-store.md section 5,
+            // Served reads), under BRACKEN_FULL_CHECK compared byte for byte with the full path's.
+            if served::servable(&command) {
+                if snapshot::full_check() {
+                    served::checked(&dir, agent, command)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                match served::answer(&dir, agent, &command, false) {
+                    Ok(Some(out)) => {
+                        served::report("served");
+                        write_stdout(&out);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if let Some(corrupt) = served::damaged(&e) {
+                            index::read::set_aside(&dir, corrupt);
+                        }
+                    }
+                }
+            }
+            let s = snapshot::Refreshing::open(&dir, snapshot::Refresh::Yes)?;
+            return run_in_store(s, agent, command);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1190,76 +1214,17 @@ fn run_read(s: &Store, agent: Option<&str>, command: Command) -> Result<()> {
                 })
                 .collect();
             let omitted = limit.map_or(0, |n| rows.len().saturating_sub(n));
-            let rows = &rows[omitted..];
+            let rows = rows[omitted..].to_vec();
             // What's new since a cursor, personal to the caller: what concerns them first.
             let (me, note) = if since.is_some() { caller(&names, agent) } else { (None, None) };
-            let for_you_ids: Vec<ContributionId> =
+            let for_you: Vec<ContributionId> =
                 me.map(|me| rows.iter().filter(|c| concerns(g, me, c)).map(|c| c.id()).collect()).unwrap_or_default();
-            let for_you: HashSet<ContributionId> = for_you_ids.iter().copied().collect();
-            if out.json {
-                let rows: Vec<Value> = rows
-                    .iter()
-                    .map(|c| {
-                        let mut v = contribution_json(g, &names, c);
-                        if let Some(view) = &view {
-                            v["superseded_by_others"] = view
-                                .by_others(&c.id())
-                                .iter()
-                                .map(|(s, a)| json!({"id": s, "author": a, "author_name": names.0.get(a)}))
-                                .collect();
-                        }
-                        v
-                    })
-                    .collect();
-                if since.is_some() || limit.is_some() {
-                    let mut v = json!({"contributions": rows, "cursor": listing::cursor(g), "omitted": omitted});
-                    if me.is_some() {
-                        v["for_you"] = json!(for_you_ids);
-                    }
-                    print_json(&v);
-                } else {
-                    print_json(&rows);
-                }
-            } else {
-                let prefixes =
-                    compact.then(|| listing::unique_prefixes(g.iter().map(|c| c.id()), listing::COMPACT_ID_DIGITS));
-                if let Some(note) = note {
-                    println!("{note}");
-                }
-                let (first, then): (Vec<&Contribution>, Vec<&Contribution>) =
-                    rows.iter().partition(|c| for_you.contains(&c.id()));
-                let headed = !first.is_empty();
-                if headed {
-                    println!("for you:");
-                }
-                for (n, &c) in first.iter().chain(&then).enumerate() {
-                    if headed && n == first.len() && !then.is_empty() {
-                        println!("everything else:");
-                    }
-                    let mut text = match &prefixes {
-                        Some(p) => compact_line(g, &names, p, c),
-                        None => line(g, &names, c),
-                    };
-                    let by_others = view.as_ref().map_or(&[][..], |v| v.by_others(&c.id()));
-                    if compact && !by_others.is_empty() {
-                        // The text gives way to the marks, so they're never what's cut.
-                        let marks = compact_marks(&names, by_others);
-                        text = listing::cap_to(text, listing::COMPACT_LINE_CHARS - marks.chars().count());
-                        text.push_str(&marks);
-                    } else {
-                        for (by, author) in by_others {
-                            text.push_str(&superseded_by_suffix(&names, by, author));
-                        }
-                    }
-                    println!("{text}");
-                }
-                if omitted > 0 {
-                    println!("omitted: {omitted} earlier (--limit)");
-                }
-                if since.is_some() {
-                    println!("cursor: {}", listing::cursor(g));
-                }
-            }
+            let marks = view.as_ref().map(|v| rows.iter().map(|c| (c.id(), v.by_others(&c.id()).to_vec())).collect());
+            let prefixes = (compact && !out.json)
+                .then(|| listing::unique_prefixes(g.iter().map(|c| c.id()), listing::COMPACT_ID_DIGITS));
+            let cursor = (since.is_some() || limit.is_some()).then(|| listing::cursor(g));
+            let page = LogPage { rows, omitted, marks, prefixes, me, for_you, note, cursor };
+            page.print(g, &names, out.json, compact, since.is_some(), limit.is_some());
         }
         Command::Findings { claim, triager, out } => {
             let names = Names::load(s)?;
@@ -1303,44 +1268,136 @@ fn run_read(s: &Store, agent: Option<&str>, command: Command) -> Result<()> {
             let c = g.get(&resolve(s, &id)?).expect("resolved ids exist");
             // Only the contributions about this one are asked whether they're current, so no view of the
             // whole graph is built (task 7a3d17f979c3).
-            let view = HiddenOne::new(g);
+            let page = ShowPage::new(g, &policy, &HiddenOne::new(g), c, now_ms(), rule);
             if out.json {
-                print_json(&show_json(g, &names, &policy, &view, c, now_ms(), &rule));
+                print_json(&page.json(g, &names));
             } else {
-                let assessment = policy.assess(g, &c.id());
-                let referrers: Vec<&Contribution> = g.referrers(&c.id()).collect();
-                let intents = live_intents(g, &view, &c.id(), now_ms(), &rule);
-                print_show(g, &names, c, assessment.as_ref(), &referrers);
-                if !intents.is_empty() {
-                    println!();
-                    println!("live intents:");
-                    println!("{}", terminal::printable(&contenders_header(&names, &rule)));
-                    for i in &intents {
-                        println!("{}", terminal::printable(&intent_line(&names, i, now_ms())));
-                    }
-                }
+                page.print(g, &names);
             }
         }
         Command::Heads { compact, out } => {
             let names = Names::load(s)?;
             let g = s.graph();
             let heads: Vec<&Contribution> = g.heads().map(|id| g.get(&id).expect("heads exist")).collect();
-            if out.json {
-                print_json(&heads.iter().map(|c| contribution_json(g, &names, c)).collect::<Vec<_>>());
-            } else {
-                let prefixes =
-                    compact.then(|| listing::unique_prefixes(g.iter().map(|c| c.id()), listing::COMPACT_ID_DIGITS));
-                for c in heads {
-                    match &prefixes {
-                        Some(p) => println!("{}", compact_line(g, &names, p, c)),
-                        None => println!("{}", line(g, &names, c)),
-                    }
-                }
-            }
+            let prefixes = (compact && !out.json)
+                .then(|| listing::unique_prefixes(g.iter().map(|c| c.id()), listing::COMPACT_ID_DIGITS));
+            print_heads(g, &names, &heads, prefixes.as_ref(), out.json);
         }
         _ => unreachable!("run_read runs only log, findings, show and heads"),
     }
     Ok(())
+}
+
+/// `heads`, in id order: as JSON, compact lines with `prefixes` (each head's shortest unique prefix), or
+/// full lines.
+fn print_heads(
+    g: &(impl Facts + ?Sized),
+    names: &Names,
+    heads: &[&Contribution],
+    prefixes: Option<&HashMap<ContributionId, String>>,
+    json: bool,
+) {
+    if json {
+        print_json(&heads.iter().map(|c| contribution_json(g, names, c)).collect::<Vec<_>>());
+        return;
+    }
+    for c in heads {
+        match prefixes {
+            Some(p) => println!("{}", compact_line(g, names, p, c)),
+            None => println!("{}", line(g, names, c)),
+        }
+    }
+}
+
+/// What `log` prints, however it was worked out (the full path in [`run_read`], or `served`).
+struct LogPage<'a> {
+    /// The rows printed, in causal order, after `--limit`.
+    rows: Vec<&'a Contribution>,
+    /// How many earlier rows `--limit` left out.
+    omitted: usize,
+    /// With a current view (`--current`, `--open`): each printed row's supersessions by other authors.
+    marks: Option<HashMap<ContributionId, Vec<(ContributionId, AgentId)>>>,
+    /// The compact form's prefixes, each printed row's shortest unique one.
+    prefixes: Option<HashMap<ContributionId, String>>,
+    /// With `--since`: the caller, if known, the rows that concern them, and a note if the caller is unknown.
+    me: Option<AgentId>,
+    for_you: Vec<ContributionId>,
+    note: Option<String>,
+    /// The causal heads as a cursor, with `--since` or `--limit`.
+    cursor: Option<String>,
+}
+
+impl LogPage<'_> {
+    fn print(&self, g: &(impl Facts + ?Sized), names: &Names, json: bool, compact: bool, since: bool, limit: bool) {
+        let no_marks: &[(ContributionId, AgentId)] = &[];
+        let by_others = |c: &Contribution| -> &[(ContributionId, AgentId)] {
+            self.marks.as_ref().and_then(|m| m.get(&c.id())).map_or(no_marks, Vec::as_slice)
+        };
+        let cursor = || self.cursor.clone().expect("a cursor is worked out with --since or --limit");
+        if json {
+            let rows: Vec<Value> = self
+                .rows
+                .iter()
+                .map(|c| {
+                    let mut v = contribution_json(g, names, c);
+                    if self.marks.is_some() {
+                        v["superseded_by_others"] = by_others(c)
+                            .iter()
+                            .map(|(s, a)| json!({"id": s, "author": a, "author_name": names.0.get(a)}))
+                            .collect();
+                    }
+                    v
+                })
+                .collect();
+            if since || limit {
+                let mut v = json!({"contributions": rows, "cursor": cursor(), "omitted": self.omitted});
+                if self.me.is_some() {
+                    v["for_you"] = json!(self.for_you);
+                }
+                print_json(&v);
+            } else {
+                print_json(&rows);
+            }
+            return;
+        }
+        if let Some(note) = &self.note {
+            println!("{note}");
+        }
+        let for_you: HashSet<ContributionId> = self.for_you.iter().copied().collect();
+        let (first, then): (Vec<&Contribution>, Vec<&Contribution>) =
+            self.rows.iter().partition(|c| for_you.contains(&c.id()));
+        let headed = !first.is_empty();
+        if headed {
+            println!("for you:");
+        }
+        for (n, &c) in first.iter().chain(&then).enumerate() {
+            if headed && n == first.len() && !then.is_empty() {
+                println!("everything else:");
+            }
+            let mut text = match &self.prefixes {
+                Some(p) => compact_line(g, names, p, c),
+                None => line(g, names, c),
+            };
+            let by_others = by_others(c);
+            if compact && !by_others.is_empty() {
+                // The text gives way to the marks, so they're never what's cut.
+                let marks = compact_marks(names, by_others);
+                text = listing::cap_to(text, listing::COMPACT_LINE_CHARS - marks.chars().count());
+                text.push_str(&marks);
+            } else {
+                for (by, author) in by_others {
+                    text.push_str(&superseded_by_suffix(names, by, author));
+                }
+            }
+            println!("{text}");
+        }
+        if self.omitted > 0 {
+            println!("omitted: {} earlier (--limit)", self.omitted);
+        }
+        if since {
+            println!("cursor: {}", cursor());
+        }
+    }
 }
 
 /// What one write command recorded, the primary record first (task `d4e958fd6719`): one labelled line
@@ -2146,9 +2203,33 @@ fn print_full_status(g: &Graph, names: &Names, policy: &Policy, rule: &IntentRul
     Ok(())
 }
 
-/// Milliseconds since the Unix epoch, now.
+/// Milliseconds since the Unix epoch, now, unless a [`PinnedNow`] holds it.
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    NOW.get().unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    })
+}
+
+thread_local! {
+    static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// While it lives, [`now_ms`] on this thread is the time it was made: the full check runs a read twice
+/// and compares the bytes, which an intent's age must not change between the two.
+struct PinnedNow;
+
+impl PinnedNow {
+    fn new() -> PinnedNow {
+        let now = now_ms();
+        NOW.set(Some(now));
+        PinnedNow
+    }
+}
+
+impl Drop for PinnedNow {
+    fn drop(&mut self) {
+        NOW.set(None);
+    }
 }
 
 /// The intent `intend --renew` supersedes: `me`'s one live intent on `target`, by this clock. Refused,
@@ -2211,7 +2292,7 @@ fn is_intent(g: &Graph, view: &CurrentView, c: &Contribution) -> bool {
 
 /// A live intent, with its root, whether it holds its target, and why it doesn't contend if it doesn't
 /// (docs/cli.md, Intents).
-fn intent_json(g: &Graph, names: &Names, i: &Intent, now: u64) -> Value {
+fn intent_json(g: &(impl Facts + ?Sized), names: &Names, i: &Intent, now: u64) -> Value {
     let mut v = contribution_json(g, names, i.claim);
     v["until"] = json!(i.until);
     v["until_ms"] = json!(i.until_ms);
@@ -2625,6 +2706,11 @@ impl Names {
         Ok(Names(s.agents()?.into_iter().map(|a| (a.agent, a.name)).collect()))
     }
 
+    /// [`Names::load`] for the replica in `dir`, without opening it.
+    fn at(dir: &Path) -> Result<Names> {
+        Ok(Names(Store::agents_at(dir)?.into_iter().map(|a| (a.agent, a.name)).collect()))
+    }
+
     fn display(&self, agent: &AgentId) -> String {
         self.0.get(agent).cloned().unwrap_or_else(|| format!("~{}", &agent.short()[..8]))
     }
@@ -2637,7 +2723,25 @@ impl Names {
     }
 }
 
-fn summary(g: &Graph, c: &Contribution) -> String {
+/// What printing a contribution asks of the graph beyond the contribution itself: whether something is
+/// retracted, and a retracted contribution's kind. A read answered from the index (`served`) answers the
+/// same questions from it, and prints through the same functions, so its bytes are the full path's.
+trait Facts {
+    fn is_retracted(&self, id: &ContributionId) -> bool;
+    fn kind_of(&self, id: &ContributionId) -> Option<BodyKind>;
+}
+
+impl Facts for Graph {
+    fn is_retracted(&self, id: &ContributionId) -> bool {
+        Graph::is_retracted(self, id)
+    }
+
+    fn kind_of(&self, id: &ContributionId) -> Option<BodyKind> {
+        self.get(id).map(|c| c.body().kind())
+    }
+}
+
+fn summary(g: &(impl Facts + ?Sized), c: &Contribution) -> String {
     let short = |id: &ContributionId| id.short();
     match c.body() {
         Body::Claim { statement, tags } if tags.is_empty() => statement.clone(),
@@ -2647,14 +2751,13 @@ fn summary(g: &Graph, c: &Contribution) -> String {
         Body::Relation { from, kind, to, note } => format!("{} {kind} {}: {note}", short(from), short(to)),
         Body::Evidence { target, verdict, method, .. } => format!("{verdict} {} via {method}", short(target)),
         Body::Retract { target, reason } => {
-            let what =
-                g.get(target).map_or_else(|| short(target), |t| format!("{} ({})", short(target), t.body().kind()));
+            let what = g.kind_of(target).map_or_else(|| short(target), |kind| format!("{} ({kind})", short(target)));
             if reason.is_empty() { what } else { format!("{what}: {reason}") }
         }
     }
 }
 
-fn line(g: &Graph, names: &Names, c: &Contribution) -> String {
+fn line(g: &(impl Facts + ?Sized), names: &Names, c: &Contribution) -> String {
     let retracted = if g.is_retracted(&c.id()) { "  (retracted)" } else { "" };
     let line = format!(
         "{}  {:<8}  {:<12}  {}{retracted}",
@@ -2667,7 +2770,12 @@ fn line(g: &Graph, names: &Names, c: &Contribution) -> String {
 }
 
 /// A contribution on one short line: its shortest unique prefix, author, kind and tags, and its text.
-fn compact_line(g: &Graph, names: &Names, prefixes: &HashMap<ContributionId, String>, c: &Contribution) -> String {
+fn compact_line(
+    g: &(impl Facts + ?Sized),
+    names: &Names,
+    prefixes: &HashMap<ContributionId, String>,
+    c: &Contribution,
+) -> String {
     let tags = match c.body() {
         Body::Claim { tags, .. } if !tags.is_empty() => format!(" [{}]", tags.join(",")),
         _ => String::new(),
@@ -2698,7 +2806,7 @@ fn body_json(body: &Body) -> Value {
 
 /// A contribution as JSON. A claim with any typed tag also gets "typed": its type, data and references, and
 /// what of them doesn't conform (`typed::json`).
-fn contribution_json(g: &Graph, names: &Names, c: &Contribution) -> Value {
+fn contribution_json(g: &(impl Facts + ?Sized), names: &Names, c: &Contribution) -> Value {
     let mut v = json!({
         "id": c.id(),
         "kind": c.body().kind(),
@@ -2717,8 +2825,64 @@ fn contribution_json(g: &Graph, names: &Names, c: &Contribution) -> Value {
     v
 }
 
-/// `show --json`: the contribution, its assessment, everything referring to it, and its live intents.
-/// `view` is the replica's current view, which a caller answering many requests works out once.
+/// What `show` prints, however it was worked out: the contribution, its assessment, everything referring
+/// to it in the graph's referrer order, and its live intents at `now` under `rule`, the winner marked.
+struct ShowPage<'a> {
+    c: &'a Contribution,
+    assessment: Option<Assessment>,
+    referrers: Vec<&'a Contribution>,
+    intents: Vec<Intent<'a>>,
+    now: u64,
+    rule: IntentRule,
+}
+
+impl<'a> ShowPage<'a> {
+    /// `view` is the replica's current view, which a caller answering many requests works out once.
+    fn new(
+        g: &'a Graph,
+        policy: &Policy,
+        view: &impl Hidden,
+        c: &'a Contribution,
+        now: u64,
+        rule: IntentRule,
+    ) -> ShowPage<'a> {
+        ShowPage {
+            c,
+            assessment: policy.assess(g, &c.id()),
+            referrers: g.referrers(&c.id()).collect(),
+            intents: live_intents(g, view, &c.id(), now, &rule),
+            now,
+            rule,
+        }
+    }
+
+    /// `show --json`: the contribution, its assessment, everything referring to it, and its live intents.
+    fn json(&self, g: &(impl Facts + ?Sized), names: &Names) -> Value {
+        let mut v = contribution_json(g, names, self.c);
+        v["assessment"] = json!(self.assessment);
+        v["referrers"] = self.referrers.iter().map(|r| contribution_json(g, names, r)).collect();
+        v["intents"] = self.intents.iter().map(|i| intent_json(g, names, i, self.now)).collect();
+        v["winner"] = json!(self.intents.iter().find(|i| i.winner).map(|i| i.claim.id()));
+        v["contenders"] = json!(self.rule.contenders);
+        v["max_for_ms"] = json!(self.rule.max_for_ms);
+        v
+    }
+
+    fn print(&self, g: &(impl Facts + ?Sized), names: &Names) {
+        print_show(g, names, self.c, self.assessment.as_ref(), &self.referrers);
+        if !self.intents.is_empty() {
+            println!();
+            println!("live intents:");
+            println!("{}", terminal::printable(&contenders_header(names, &self.rule)));
+            for i in &self.intents {
+                println!("{}", terminal::printable(&intent_line(names, i, self.now)));
+            }
+        }
+    }
+}
+
+/// `show --json` from the graph. `view` is the replica's current view, which a caller answering many
+/// requests works out once.
 fn show_json(
     g: &Graph,
     names: &Names,
@@ -2728,15 +2892,7 @@ fn show_json(
     now: u64,
     rule: &IntentRule,
 ) -> Value {
-    let mut v = contribution_json(g, names, c);
-    v["assessment"] = json!(policy.assess(g, &c.id()));
-    v["referrers"] = g.referrers(&c.id()).map(|r| contribution_json(g, names, r)).collect();
-    let intents = live_intents(g, view, &c.id(), now, rule);
-    v["intents"] = intents.iter().map(|i| intent_json(g, names, i, now)).collect();
-    v["winner"] = json!(intents.iter().find(|i| i.winner).map(|i| i.claim.id()));
-    v["contenders"] = json!(rule.contenders);
-    v["max_for_ms"] = json!(rule.max_for_ms);
-    v
+    ShowPage::new(g, policy, view, c, now, rule.clone()).json(g, names)
 }
 
 /// `accepted --json`: the accepted layer under `policy`, and its conflicts.
@@ -2756,7 +2912,7 @@ fn accepted_json(g: &Graph, names: &Names, policy: &Policy) -> Value {
 }
 
 fn print_show(
-    g: &Graph,
+    g: &(impl Facts + ?Sized),
     names: &Names,
     c: &Contribution,
     assessment: Option<&Assessment>,
