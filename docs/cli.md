@@ -258,8 +258,8 @@ A value holding several items joins them with `+`, as a tag holds one value per 
 where it is needed, and `decision`, `gotcha`, `preference`, `reference` and `task`) is 1 to 8 scopes, none
 repeated, where the reserved `all` and `archive` combine with no other. `touches` (on `task`) is a footprint
 of 1 to 16 relative `/`-separated paths, at most 256 bytes, with no empty, `.`, `..` or `*` segment, or `*`
-alone. A `digest` needs `scope`, `of` and `count`, and is written with its `--depends-on` sources; nothing
-reads digests yet, and footprints are only recorded, by `--attr` and `intend --touches`
+alone. A `digest` needs `scope`, `of` and `count`, and is written with its `--depends-on` sources; `brief`
+reads digests (Briefs, below), and footprints are only recorded, by `--attr` and `intend --touches`
 ([brief-and-intents.md](design/brief-and-intents.md)).
 
 These are client checks: validity never looks at tags, so a contribution written another way stays valid.
@@ -267,6 +267,70 @@ These are client checks: validity never looks at tags, so a contribution written
 "refs": [{"role", "id"}], "problems"}`, where `problems` lists what doesn't conform (a reference that isn't a
 parent included), at most 20 and then a count of the rest, and refuse nothing. A claim whose plain tags
 break the syntax gets the field too. Reading tags is linear in their number. The shapes are listed in [development.md](development.md), Typed claims.
+
+## Briefs
+
+`bracken brief` is one bounded, deterministic start-of-task read ([brief-and-intents.md](design/brief-and-intents.md),
+section 2). Per type (`--of`, by default decision, gotcha, preference and reference, in that order), it prints the
+validated digests that serve the brief's scopes, then every current item of that type that no served digest
+covers. It is a read: through `scripts/bk` it pulls first.
+
+```sh
+bracken brief --task $TASK --scope merge-gate --authority manager --validator manager --validator reviewer
+bracken brief --of gotcha --level full --budget 32000   # gotchas only, in full, digests off
+bracken brief ... --archived                            # also the items only an archive digest covers
+bracken brief ... --json                                # the same content
+```
+
+- **Digests** are claims typed `digest` (Typed claims, above). Their sources are their current `depends_on`
+  relations written by their own author. A digest is used only when the brief's policy (`--validator`,
+  `--min-passes`, with follow-changes always on) assesses it `accepted` or `needs_recheck`, and its counted
+  passes (never its author's own) from at least `--min-passes` validators *cover* its sources: every current
+  source relation, and every retraction of one (or of a retraction), is a causal ancestor of the pass. Its
+  `count` must also equal its sources of type `of`. Without `--validator`, or with `--no-digests`, no digest is
+  used, and the header says `digests off: ...`.
+  - *served* (accepted, validated): `digest <id> (<scope>) <date> <author>, <n> <type> items, validated by
+    <validators>: <text>`, and its sources aren't listed again;
+  - *stale* (needs_recheck, validated): `STALE digest <id> (<scope>): <n> sources changed`, its text withheld,
+    then each change's live replacement in full (or `retracted <id>`) and its unchanged sources at `summary`;
+  - *unvalidated* (accepted or needs_recheck, but not covered, or a wrong `count`): `UNVALIDATED digest <id>
+    (<scope>): <why>`. Its text and its scoping are unused, so its sources print raw;
+  - pending, rejected, superseded or retracted: ignored, so its sources print raw.
+- **Scopes.** The brief serves `--scope` values, the task's `scope:` values and `all`; with none of the first
+  two, every scope. An item's scopes are its own `scope:` if it has one, else those of every validated digest
+  (served or stale) of its type that lists it, else `all`. An item whose only scope is `archive` is left out
+  and counted in the footer, unless `--archived`. STALE and UNVALIDATED lines print for digests that meet the
+  brief's scopes, and for `archive` digests.
+- **Authority.** Decision and preference items count only from `--authority` authors (repeatable). Without
+  `--authority`, those from every author print as ids only, whatever `--level`, and the header says so.
+- **Levels** nest: `ids` is `<id12> <date> <author>` (the date is the item's `date:` attribute, else its
+  timestamp's day in UTC), `summary` adds the first sentence (cut at 240 bytes), and `full` the whole statement.
+  Every Ground string in the text is escaped as in `log`.
+- **Budget** (`--budget`, 16000 bytes of output). The header, task, STALE and UNVALIDATED lines, "for you" and
+  the footer always print. Then each other line (a STALE digest's expansion, a served digest, an uncovered
+  item, in output order) gets its ids line while those fit; the rest are omitted and counted in the footer,
+  `omitted: <n> <type> items (rerun with --of <type> --level ids, or a larger --budget)`. Then each line printed
+  is raised to its level (`full` for a served digest or a replacement, `summary` for an unchanged source,
+  `--level` for an item), in order, where that fits.
+- **The task** (`--task`): its statement in full, what currently implements it with its status, its live
+  intents, and the open findings against what implements it (triaged by `--triager`, manager by default).
+- **For you** (`--as`): contradictions of your current claims, with their triage, and answers (`refines`
+  relations from others' contributions) to your current `question` claims, at most 20 lines of each.
+- **Determinism.** Sections in the order above, digests by scope then id, items in causal order. Nothing
+  reads the clock except the task's live intents, so the same heads give the same bytes. The footer ends with
+  the cursor (the causal heads, as `log --since` takes them).
+
+`--json` gives `{"cursor", "policy": {"validators", "min_passes", "follow_changes"}, "digests_off", "scopes"
+(null for every scope), "authority", "budget", "used" (the text's bytes), "level", "task"?: {"id", "author",
+"author_name", "date", "statement", "implemented_by": [{"id", "kind", "author", "author_name", "status"}],
+"intents": {"live": [{"id", "author", "until", "root", "winner"}]}, "open_findings": [{"id", "against", "triage"}]}, "sections":
+[{"type", "digests": [{"id", "scope", "author", "author_name", "count", "sources", "validated_by", "status"
+(accepted, needs_recheck or unvalidated), "level" and "text" (served), "changes" and "expanded" (stale), "reason"
+(unvalidated)}], "items": [{"id", "level", "date", "author", "author_name", "text"?}], "omitted", "archived"}],
+"for_you"?: {"caller", "contradictions": [{"relation", "from", "to", "author", "triage"}], "answers":
+[{"relation", "from", "question"}]}}`. An omitted line's level is `omitted`. The task lists every live intent with
+`show`'s marks (`[winner]`, `renews <root>`; see Intents) under the default rule, any author up to 4h out;
+`--contender` and `--max-for` on `brief` come with `bracken queue` (brief-and-intents.md section 4, PR 5).
 
 ## Intents
 

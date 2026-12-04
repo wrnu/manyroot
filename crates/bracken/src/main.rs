@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use intents::{INTENT_TAG, Intent, IntentRule, TOUCHES_TAG, UNTIL_TAG, intent_until, live_intents};
 
+mod brief;
 mod index;
 mod intents;
 mod listing;
@@ -369,6 +370,11 @@ enum Command {
         #[command(flatten)]
         out: Output,
     },
+    /// One bounded, deterministic start-of-task read: per type, validated digests in place of the items they
+    /// summarise, then every item no served digest covers, within a byte budget (docs/cli.md, Briefs).
+    /// A digest is used only when the brief's --validator passes (never its author's) cover its current
+    /// sources; a stale one is withheld and its changes listed. Without --validator, digests are off.
+    Brief(brief::BriefArgs),
     /// Say you're working on a contribution, so others don't start the same work: an intent claim
     /// (tagged `intent`, with its expiry) that refines it. It ends when it expires, when you retract
     /// it, or when you relate something that implements the contribution. When several intents are
@@ -872,6 +878,7 @@ fn run_in_store(mut s: snapshot::Refreshing, agent: Option<&str>, command: Comma
             run_read(&s, agent, command)?
         }
         Command::Batch => run_batch(&s, agent)?,
+        Command::Brief(args) => brief::run(&s, agent, args)?,
         Command::Cat { id } => {
             let id = resolve(&s, &id)?;
             let Body::Artifact { content, .. } = s.graph().get(&id).expect("resolved ids exist").body() else {
