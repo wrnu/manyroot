@@ -3,8 +3,9 @@
 > **Design, 2026-12-03.** Task `d13c20827a46`, under decision `5bacd1da24d0`
 > item 4: `bracken brief` with self-invalidating digest claims, and
 > deterministic intent tie-breaking with `touches:` footprints for the work
-> queue. Design only: nothing here is built. Open questions went to the
-> manager as a `question` claim, listed at the end.
+> queue. Design only: nothing here is built. The open questions went to the
+> manager (`57ea685d8df6`), who answered in decision `85c683e6bd88`
+> (section 5).
 
 Two mechanisms, both from research C (R8, R9) and layers.md Phase 6:
 
@@ -114,7 +115,8 @@ bracken claim "<summary text>" --type digest \
 
 - **Shape** (a new entry in `typed.rs` `SHAPES`):
   - type `digest`, plain tag `digest`;
-  - `scope`, required: a `Word`, the component it serves;
+  - `scope`, required: the components it serves, one or more `Word`s
+    joined by `+` (below);
   - `of`, required: a `Word`, the type it summarises (`decision`, `gotcha`,
     `preference`, `reference`, or any other);
   - `count`, required: a `Count`, how many sources it summarises;
@@ -139,18 +141,32 @@ bracken claim "<summary text>" --type digest \
   - each source is of type `of`.
 
   A pass is a judgment, so it's the validator's name on the line.
+- **Who validates, for this team** (decision `85c683e6bd88`):
+  `--validator manager --min-passes 1` for digests a builder or gardener
+  writes. Briefs pass `--validator manager --validator reviewer
+  --min-passes 1`, so a digest the manager writes can be validated by
+  `reviewer`. The author never counts, so the manager can't pass their
+  own.
 - **Updating.** Its author supersedes it with a new version. The new
   version is pending until it is passed. Meanwhile the brief falls back to
   raw items (section 2.5), so an update never hides anything. A validator may
   instead re-pass a `needs_recheck` digest whose text still holds after the
   change. That clears it under the existing rule.
 
-`scope` is added as an optional `Word` key to the shapes of `decision`,
-`gotcha`, `preference`, `reference` and `task`. New items can then say where
-they apply (`--attr scope=weave`). `all` and `archive` are reserved: `all`
-is every brief, and `archive` is covered in section 2.3. One value per key
-holds, as for every attribute. An item that applies to two components is
-`all`, or is digested into both.
+`scope` is added as an optional key to the shapes of `decision`, `gotcha`,
+`preference`, `reference` and `task`. New items can then say where they
+apply (`--attr scope=weave`). An item may name several scopes (decision
+`85c683e6bd88`). A tag holds one value per key, so they are joined by `+`,
+as `touches:` is (section 3.3): `--attr scope=weave+merge-gate`. That is a
+new `Kind::Words`: 1 to 8 `Word`s joined by `+`, with none repeated. Most
+items take one. A digest's `scope` takes several the same way, and serves
+each brief whose scopes it meets. `all` and `archive` are reserved: `all`
+is every brief, and `archive` is covered in section 2.3. Neither combines
+with another scope.
+
+This team's vocabulary (decision `85c683e6bd88`) is `weave`, `ground`,
+`merge-gate`, `eval`, `view`, `protocol` and `process`. It is a
+convention, not checked by `bracken`, so other Grounds choose their own.
 
 ### 2.3 Scoping legacy items without their authors' keys
 
@@ -200,16 +216,16 @@ Defaults: `--of decision --of gotcha --of preference --of reference`;
 1. **Open once.** Open the replica, read its heads, and build one `Policy`
    from the flags with `follow_changes = true` (no flag turns it off), and
    one `Assessor`.
-2. **Scopes.** `S` is the `--scope` values, plus the task's `scope:` if
-   `--task` has one, plus `all`. With no `--scope` and no task scope, `S`
+2. **Scopes.** `S` is the `--scope` values, plus the task's `scope:`
+   values if `--task` has any, plus `all`. With no `--scope` and no task scope, `S`
    is every scope: the brief can't narrow, and says so in its header.
 3. **The task** (with `--task`). Its statement in full, and its state:
    - what current `implements` it;
    - its live intents and the winner (section 3);
    - open findings against what implements it.
 4. **Per type `T`, in `--of` order:**
-   1. **Digests:** current `type:digest` claims with `of:T` and `scope` in
-      `S`, assessed. Each is one of:
+   1. **Digests:** current `type:digest` claims with `of:T` and a
+      `scope` value in `S`, assessed. Each is one of:
       - *served* (`accepted`): its text in full.
       - *stale* (`needs_recheck`): its text withheld, and a line
         `STALE digest <id> (<scope>): <n> sources changed`. Then the
@@ -409,8 +425,8 @@ bracken intend <task> --touches crates/bracken/src+docs
   reach the team server (a partition, or a Ground without one) can arrive
   after the winner started, and can have a smaller root. The rule then
   names it. The queue shows the task as `contested: winner changed` for
-  the manager or the two agents to settle. The question below asks whether
-  to pin a winner instead.
+  the manager or the two agents to settle. No winner is pinned: the rule stays the
+  smallest root id, with no `confirmed` claim (decision `85c683e6bd88`).
 - **Old Grounds:** an intent without `touches:` or renewal reads as today.
   `status` keeps listing every live intent, and marks the winner.
 
@@ -438,11 +454,11 @@ advice: it never blocks an `intend`.
 | PR | Contents | Class and review | Done when |
 |---|---|---|---|
 | **1** (this) | This design, and its docs/README.md row | docs; security | merged with the measurements and this plan |
-| **2** | `typed.rs`: the `digest` shape; `scope` on decision, gotcha, preference, reference and task; `Kind::Footprint` and `touches` on task. docs/cli.md and development.md's shape list | CLI; security | shape tests: a digest without `depends_on` or `count` is refused; footprint syntax and the limit of 16 |
+| **2** | `typed.rs`: the `digest` shape; `scope` (`Kind::Words`, several scopes joined by `+`) on decision, gotcha, preference, reference and task; `Kind::Footprint` and `touches` on task. docs/cli.md and development.md's shape list | CLI; security | shape tests: a digest without `depends_on` or `count` is refused; a repeated scope, or `all` or `archive` with another, is refused; footprint syntax and the limit of 16 |
 | **3** | `bracken brief` (new `crates/bracken/src/brief.rs`), text and `--json`. docs/cli.md *Briefs* | CLI; security | tests on throwaway Grounds: an author-only pass isn't served; a stale digest is withheld and its changes expanded; a new item is shown raw; an `archive` digest hides only when validated; a stranger's decision is filtered by `--authority`; budget degradation never drops a STALE line or an unlisted omission; the same heads give the same bytes. Timed on a Ground copy: p50 under 400 ms |
 | **4** | Intents: the winner rule in `live_intents`; `intend --touches` and `--renew`; `status` and `show` mark the winner | CLI; security | tests: concurrent intents give the same winner on two replicas with different arrival order; a causally later intent loses; a renewal keeps its rank; expiry hands the task back |
 | **5** | `bracken queue`: states, footprint overlap, `--task`, `--json` | CLI; security | tests for each state and overlap, segment-prefix but not string-prefix; an agents.md row |
-| **6** | Seeding (Ground writes, no code): a digester writes digests of decisions and gotchas by scope (an `archive` one for the Forge era); the manager's validator passes them. Then an `experiment` claim: the builder brief's start-of-task reads become `scripts/bk brief --task <id> --scope <s> --authority manager --validator <v>` | process experiment (AGENTS.md §6) | the metrics below |
+| **6** | Seeding (Ground writes, no code): a digester writes digests of decisions and gotchas by scope (an `archive` one for the Forge era); the manager passes them, or `reviewer` passes the manager's own. Then an `experiment` claim: the builder brief's start-of-task reads become `scripts/bk brief --task <id> --scope <s> --authority manager --validator <v>` | process experiment (AGENTS.md §6) | the metrics below |
 
 PRs 2 and 4 are independent. 3 needs 2, 5 needs 2 and 4, and 6 needs 3.
 None touches `crates/manyroot`, `crates/tree`, `scripts/` or a frozen
@@ -464,18 +480,18 @@ list is a separate rule change, retiring that list.
 Whether briefs improve what agents deliver is research C's open question
 1, and needs model spend, so it is out of scope here.
 
-## 5. Open questions (sent to the manager)
+## 5. Decided questions
 
-Question claim `57ea685d8df6` (task `d13c20827a46`), with recommendations:
+Question claim `57ea685d8df6` (task `d13c20827a46`) was answered by the
+manager's decision `85c683e6bd88` (2026-12-03), and this doc follows it:
 
-1. **Late arrivals.** Accept that the winner can change when a partitioned
-   intent arrives (recommended: rare with one team server, and visible),
-   or pin it with a `confirmed` claim after a successful settle.
-2. **Digest validators.** Recommended: `--validator manager`, with the
-   author never counting, and `min_passes 1`. Security reviews a digest
-   PR's Ground writes as data, not as a separate validator.
-3. **This team's scopes.** Recommended: `weave`, `ground`, `merge-gate`,
-   `eval`, `view`, `protocol` and `process`, plus `all` and `archive`. One
-   scope per item.
-4. **`queue`**: its own command (recommended), or a mode of `status`
-   (agents.md's open question).
+1. **Late arrivals:** accepted. The winner stays the smallest root id among
+   the causally earliest contenders, with no `confirmed` claim. The queue
+   shows a winner that changed (section 3.4).
+2. **Digest validators:** `--validator manager --min-passes 1` for digests a
+   builder or gardener writes. Briefs also accept `reviewer`, so a
+   manager-authored digest can be validated (section 2.2).
+3. **Scopes:** the vocabulary `weave`, `ground`, `merge-gate`, `eval`,
+   `view`, `protocol` and `process`, plus the reserved `all` and `archive`.
+   An item may take several scopes, joined by `+` (section 2.2).
+4. **`bracken queue`:** its own command, with `--json` (section 3.5).
