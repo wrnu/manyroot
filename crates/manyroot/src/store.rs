@@ -379,20 +379,7 @@ impl Store {
 
     /// Local identities, sorted by name.
     pub fn identities(&self) -> Result<Vec<Identity>, StoreError> {
-        let mut out = Vec::new();
-        let Some(ids) = open_sub(&open_root(&self.dir)?, "identities")? else { return Ok(out) };
-        for (name, kind) in ids.entries().map_err(|e| fail(ids.path().to_owned(), e))? {
-            let Some(name) = name.to_str().filter(|n| n.ends_with(".json")) else { continue };
-            let path = ids.join(name);
-            if kind != Kind::File {
-                return Err(StoreError::Corrupt { path, reason: fsx::NOT_A_FILE.into() });
-            }
-            let bytes = ids.read(name, MAX_SMALL_FILE).map_err(|e| fail(path.clone(), e))?;
-            // Checks the name, and that it's the file's.
-            out.push(Identity::parse(&path, &bytes)?);
-        }
-        out.sort_by(|a, b| a.name().cmp(b.name()));
-        Ok(out)
+        identities_at(&self.dir)
     }
 
     /// Every agent with a known name: the public directory plus local identities, sorted by name.
@@ -404,12 +391,19 @@ impl Store {
     /// a dot are skipped, as another process's write in flight. [`Store::open`] doesn't read `agents/`,
     /// so call this to check it.
     pub fn agents(&self) -> Result<Vec<AgentEntry>, StoreError> {
+        Store::agents_at(&self.dir)
+    }
+
+    /// [`Store::agents`] for the replica in `dir`, with the same reads and checks, without opening it: for a
+    /// read answered from an index of the replica rather than from a store.
+    pub fn agents_at(dir: &Path) -> Result<Vec<AgentEntry>, StoreError> {
+        let agents_dir = dir.join("agents");
         let mut by_name: BTreeMap<String, AgentEntry> =
-            self.directory()?.into_iter().map(|e| (e.name.clone(), e)).collect();
+            directory_at(dir)?.into_iter().map(|e| (e.name.clone(), e)).collect();
         let mut by_key: HashMap<AgentId, String> = by_name.values().map(|e| (e.agent, e.name.clone())).collect();
-        for identity in self.identities()? {
+        for identity in identities_at(dir)? {
             let local = AgentEntry { name: identity.name().to_owned(), agent: identity.agent_id() };
-            let entry_path = self.agents_dir().join(format!("{}.json", local.name));
+            let entry_path = agents_dir.join(format!("{}.json", local.name));
             match (by_name.get(&local.name), by_key.get(&local.agent)) {
                 (Some(listed), _) if listed.agent != local.agent => {
                     return Err(StoreError::Corrupt {
@@ -419,7 +413,7 @@ impl Store {
                 }
                 (_, Some(other)) if *other != local.name => {
                     return Err(StoreError::Corrupt {
-                        path: self.agents_dir().join(format!("{other}.json")),
+                        path: agents_dir.join(format!("{other}.json")),
                         reason: format!("lists local identity {:?}'s key under another name", local.name),
                     });
                 }
@@ -438,39 +432,130 @@ impl Store {
     /// isn't a regular file named `<name>.json` for a valid name, whose `name` isn't its file's, or a
     /// second entry for a name or a key.
     pub fn directory(&self) -> Result<Vec<AgentEntry>, StoreError> {
-        let mut by_name: BTreeMap<String, AgentEntry> = BTreeMap::new();
-        let mut by_key: HashMap<AgentId, String> = HashMap::new();
-        let Some(dir) = open_sub(&open_root(&self.dir)?, "agents")? else { return Ok(Vec::new()) };
-        for (file_name, kind) in dir.entries().map_err(|e| fail(dir.path().to_owned(), e))? {
-            let path = dir.path().join(&file_name);
-            let corrupt = |reason: String| StoreError::Corrupt { path: path.clone(), reason };
-            let Some(file_name) = file_name.to_str() else {
-                return Err(corrupt("not named <name>.json".into()));
-            };
-            if file_name.starts_with('.') {
-                continue; // in-flight write from another process
-            }
-            let Some(stem) = file_name.strip_suffix(".json").filter(|n| identity::validate_name(n).is_ok()) else {
-                return Err(corrupt("not named <name>.json for a valid name".into()));
-            };
-            if kind != Kind::File {
-                return Err(corrupt(fsx::NOT_A_FILE.into()));
-            }
-            let bytes = dir.read(file_name, MAX_SMALL_FILE).map_err(|e| fail(path.clone(), e))?;
-            let listed: AgentEntry = serde_json::from_slice(&bytes).map_err(|e| corrupt(e.to_string()))?;
-            if listed.name != stem {
-                return Err(corrupt(format!("names {:?}, not {stem:?}", listed.name)));
-            }
-            if by_name.contains_key(&listed.name) {
-                return Err(corrupt(format!("a second entry named {:?}", listed.name)));
-            }
-            if let Some(other) = by_key.insert(listed.agent, listed.name.clone()) {
-                return Err(corrupt(format!("lists the key of {other:?} under another name")));
-            }
-            by_name.insert(listed.name.clone(), listed);
-        }
-        Ok(by_name.into_values().collect())
+        directory_at(&self.dir)
     }
+
+    /// The replica in `dir`'s `ground.json`, read and checked as every open reads it first, without
+    /// listing or reading any object.
+    pub fn ground_info_at(dir: &Path) -> Result<GroundInfo, StoreError> {
+        read_info(dir)
+    }
+
+    /// The object `id` of the replica in `dir`, read and decoded as an open reads each object: `objects/`,
+    /// its shard and the file opened without following a link, the file a regular one of at most a
+    /// contribution's largest size, in its one canonical encoding, refused unless its content's id is `id`.
+    /// Its signature and the graph's rules aren't checked: the caller vouches for them, as for
+    /// [`Store::open_trusting`]'s contributions.
+    pub fn read_object_at(dir: &Path, id: &ContributionId) -> Result<Contribution, StoreError> {
+        let path = object_path(dir, id);
+        let Some(objects) = open_sub(&open_root(dir)?, "objects")? else {
+            return Err(StoreError::Io { path, source: std::io::ErrorKind::NotFound.into() });
+        };
+        read_object(&objects, dir, path)
+    }
+
+    /// What [`Store::open`]'s listing of `objects/` sees, with its own checks, listing the files only of
+    /// the shard directories `list` names: for a read that keeps its own index of the objects and lists
+    /// only what may have changed. `None` if there's no `objects/`. Every refusal is the open's: a
+    /// symlinked `objects/` or shard, or an entry of `objects/` not named with a dot that isn't UTF-8 or
+    /// isn't a real directory, is [`StoreError::Corrupt`]. In a listed shard, entries named with a dot or
+    /// not in UTF-8 are skipped, as the open skips them; every other entry is given with whether the
+    /// listing says it's a regular file.
+    pub fn list_objects_at(dir: &Path, list: impl Fn(&str) -> bool) -> Result<Option<ObjectListing>, StoreError> {
+        let Some(objects) = open_sub(&open_root(dir)?, "objects")? else { return Ok(None) };
+        let not_a_shard =
+            |path: PathBuf| StoreError::Corrupt { path, reason: "not a shard directory (or a symlink)".into() };
+        let mut out = ObjectListing::default();
+        for (name, kind) in objects.entries().map_err(|e| fail(objects.path().to_owned(), e))? {
+            let path = objects.path().join(&name);
+            let Some(name) = name.to_str() else { return Err(not_a_shard(path)) };
+            if name.starts_with('.') {
+                continue;
+            }
+            if kind != Kind::Dir {
+                return Err(not_a_shard(path));
+            }
+            out.shards.push(name.to_owned());
+            if !list(name) {
+                continue;
+            }
+            let shard = match objects.sub(name) {
+                Err(e) if fsx::refusal(&e).is_some() => return Err(not_a_shard(path)),
+                other => other.map_err(|e| fail(path.clone(), e))?,
+            };
+            for (file_name, kind) in shard.entries().map_err(|e| fail(path.clone(), e))? {
+                let Some(file_name) = file_name.to_str() else { continue };
+                if file_name.starts_with('.') {
+                    continue; // in-flight write from another process
+                }
+                out.files.push((name.to_owned(), file_name.to_owned(), kind == Kind::File));
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// [`Store::list_objects_at`]'s answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectListing {
+    /// Every shard directory, listed or not, in the order the directory gave them.
+    pub shards: Vec<String>,
+    /// The entries of the listed shards: shard, file name, and whether it's a regular file.
+    pub files: Vec<(String, String, bool)>,
+}
+
+/// [`Store::identities`] for the replica in `dir`.
+fn identities_at(dir: &Path) -> Result<Vec<Identity>, StoreError> {
+    let mut out = Vec::new();
+    let Some(ids) = open_sub(&open_root(dir)?, "identities")? else { return Ok(out) };
+    for (name, kind) in ids.entries().map_err(|e| fail(ids.path().to_owned(), e))? {
+        let Some(name) = name.to_str().filter(|n| n.ends_with(".json")) else { continue };
+        let path = ids.join(name);
+        if kind != Kind::File {
+            return Err(StoreError::Corrupt { path, reason: fsx::NOT_A_FILE.into() });
+        }
+        let bytes = ids.read(name, MAX_SMALL_FILE).map_err(|e| fail(path.clone(), e))?;
+        // Checks the name, and that it's the file's.
+        out.push(Identity::parse(&path, &bytes)?);
+    }
+    out.sort_by(|a, b| a.name().cmp(b.name()));
+    Ok(out)
+}
+
+/// [`Store::directory`] for the replica in `dir`.
+fn directory_at(dir: &Path) -> Result<Vec<AgentEntry>, StoreError> {
+    let mut by_name: BTreeMap<String, AgentEntry> = BTreeMap::new();
+    let mut by_key: HashMap<AgentId, String> = HashMap::new();
+    let Some(dir) = open_sub(&open_root(dir)?, "agents")? else { return Ok(Vec::new()) };
+    for (file_name, kind) in dir.entries().map_err(|e| fail(dir.path().to_owned(), e))? {
+        let path = dir.path().join(&file_name);
+        let corrupt = |reason: String| StoreError::Corrupt { path: path.clone(), reason };
+        let Some(file_name) = file_name.to_str() else {
+            return Err(corrupt("not named <name>.json".into()));
+        };
+        if file_name.starts_with('.') {
+            continue; // in-flight write from another process
+        }
+        let Some(stem) = file_name.strip_suffix(".json").filter(|n| identity::validate_name(n).is_ok()) else {
+            return Err(corrupt("not named <name>.json for a valid name".into()));
+        };
+        if kind != Kind::File {
+            return Err(corrupt(fsx::NOT_A_FILE.into()));
+        }
+        let bytes = dir.read(file_name, MAX_SMALL_FILE).map_err(|e| fail(path.clone(), e))?;
+        let listed: AgentEntry = serde_json::from_slice(&bytes).map_err(|e| corrupt(e.to_string()))?;
+        if listed.name != stem {
+            return Err(corrupt(format!("names {:?}, not {stem:?}", listed.name)));
+        }
+        if by_name.contains_key(&listed.name) {
+            return Err(corrupt(format!("a second entry named {:?}", listed.name)));
+        }
+        if let Some(other) = by_key.insert(listed.agent, listed.name.clone()) {
+            return Err(corrupt(format!("lists the key of {other:?} under another name")));
+        }
+        by_name.insert(listed.name.clone(), listed);
+    }
+    Ok(by_name.into_values().collect())
 }
 
 /// Exchanges contributions so both replicas end up holding the union, through
