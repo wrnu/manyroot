@@ -195,7 +195,7 @@ enum Seen {
 
 /// Steps 1 and 2 (section 5): *T*, if this filesystem's stamps can be trusted, then every shard's state,
 /// taken before anything lists `objects/`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Before {
     clock: Option<i128>,
     shards: Vec<Seen>,
@@ -355,11 +355,12 @@ pub fn path(dir: &Path) -> Result<PathBuf> {
 /// Opens the index file. Anything there that isn't a regular file (a directory, a link, a FIFO) is damage,
 /// so the next generation is used (security review note 2). The connection distrusts the file's schema:
 /// no SQL functions run from it, and defensive mode refuses writes that could corrupt it (note 5).
-fn open_db(path: &Path, busy: Duration) -> Result<Connection> {
+/// A missing file is made (`create`), or is an error.
+fn open_db(path: &Path, busy: Duration, create: bool) -> Result<Connection> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if !m.file_type().is_file() => return Err(NotAFile.into()),
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_in_wal(path)?,
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => create_in_wal(path)?,
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -411,7 +412,9 @@ fn create_in_wal(path: &Path) -> Result<()> {
         }
     })();
     for suffix in ["", "-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", private.display()));
+        let mut file = private.as_os_str().to_owned();
+        file.push(suffix);
+        let _ = std::fs::remove_file(&file);
     }
     made
 }
@@ -421,7 +424,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// SQLite saying the file isn't a sound database: a new generation (section 6, Rebuilds).
-fn is_damage(e: &anyhow::Error) -> bool {
+pub(crate) fn is_damage(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
             matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
@@ -572,7 +575,7 @@ fn refresh_file(
     opts: Options,
     written: &HashSet<ContributionId>,
 ) -> Result<Outcome> {
-    let mut conn = open_db(path, opts.busy)?;
+    let mut conn = open_db(path, opts.busy, true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let outcome = match reconcile(&tx, dir, path, store, before, record, opts, written) {
         Ok(outcome) => outcome,
@@ -608,7 +611,7 @@ pub fn rebuild(dir: &Path, store: &Store, before: &Before) -> Result<()> {
     let cache = cache_dir(dir)?;
     let generation = current_generation(&cache).unwrap_or(1);
     let attempt = |path: &Path| -> Result<()> {
-        let mut conn = open_db(path, BUSY)?;
+        let mut conn = open_db(path, BUSY, true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         rebuild_in(&tx, dir, path, store, before, Record::Yes, Options::default())?;
         tx.commit()?;
@@ -1701,7 +1704,7 @@ pub fn compare(dir: &Path, store: &Store, before: &Before) -> Result<()> {
     let Ok(cache) = std::fs::canonicalize(dir.join("cache")) else { return Ok(()) };
     let Some(generation) = current_generation(&cache) else { return Ok(()) };
     let path = cache.join(file_name(generation));
-    let mut conn = open_db(&path, BUSY).with_context(|| format!("opening {}", path.display()))?;
+    let mut conn = open_db(&path, BUSY, true).with_context(|| format!("opening {}", path.display()))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let stats = Before { clock: None, shards: before.shards.clone() };
     // The first pass in a savepoint, so a second starts from the index as it is (finding 48732994a715):
@@ -1761,6 +1764,8 @@ fn replica(tx: &Connection, dir: &Path, path: &Path, store: &Store, want: &Answe
     }
     Ok(Replica::Ahead)
 }
+
+pub mod read;
 
 #[cfg(test)]
 mod tests;

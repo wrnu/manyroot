@@ -56,11 +56,21 @@ impl Since {
     /// A date (`2026-10-29`, from its start in UTC), an RFC 3339 time in UTC (`2026-10-29T18:27:00Z`), or
     /// else a cursor. Ids are hex, so a cursor never looks like a date.
     pub fn parse(g: &Graph, s: &str) -> Result<Since> {
+        match Since::date(s) {
+            Some(ms) => Ok(Since::From(ms?)),
+            None => Ok(Since::Unseen(seen(g, s.trim())?)),
+        }
+    }
+
+    /// A date or time, as [`Since::parse`] reads one, in milliseconds since the Unix epoch; `None` if `s`
+    /// is a cursor.
+    pub fn date(s: &str) -> Option<Result<u64>> {
         let s = s.trim();
         let dated = s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[..4].iter().all(u8::is_ascii_digit);
-        if !dated {
-            return Ok(Since::Unseen(seen(g, s)?));
-        }
+        dated.then(|| Since::time(s))
+    }
+
+    fn time(s: &str) -> Result<u64> {
         let time = if s.len() == 10 { format!("{s}T00:00:00Z") } else { s.to_owned() };
         let at = humantime::parse_rfc3339(&time).map_err(|e| {
             anyhow::anyhow!(
@@ -68,7 +78,7 @@ impl Since {
             )
         })?;
         let ms = at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        Ok(Since::From(u64::try_from(ms).unwrap_or(u64::MAX)))
+        Ok(u64::try_from(ms).unwrap_or(u64::MAX))
     }
 
     pub fn admits(&self, c: &Contribution) -> bool {

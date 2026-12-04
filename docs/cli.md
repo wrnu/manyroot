@@ -92,6 +92,16 @@ Untriaged and confirmed ones block the claim. These are `log --open`'s rules, wh
 `findings` looks at the claim itself, current or not, merged or not, as the merge gate does. `--json` gives
 `{"claim", "triager", "triager_name", "findings": [{"id", "triage", "task", "blocks"}], "blocking"}`.
 
+## Reads from the index
+
+`heads`, `show` (unless `--follow-changes`) and `log` (unless `--open` or `--since <cursor>`) are
+answered from the index in `cache/` without opening the store, when it holds exactly what `objects/`
+holds (docs/design/index-store.md section 5, Served reads): tens of milliseconds where a full read takes
+hundreds. Each read checks that with a stat of every shard and a listing of the ones that changed, and
+reads only the printed rows' objects. Whatever the index can't answer for certain, the read answers as
+below, through the snapshot, and words every error the same way. A `log` printing more than 1,000 rows
+goes that way too. The output is the same either way, which `BRACKEN_FULL_CHECK` compares.
+
 ## The verified snapshot
 
 Every read and write opens the replica through `cache/snapshot` in it (`.bracken/cache/snapshot`): the
@@ -123,7 +133,9 @@ that are most of a read's cost.
   that's gone or out of causal order) is ignored: the read is a full check, which then rewrites it. A
   new object that breaks a rule fails the read exactly as a full check does.
 - **Forcing a full check.** `BRACKEN_FULL_CHECK=1` makes every read a full check that neither reads nor
-  writes the snapshot. `scripts/merge`, `scripts/verify-seq` and `scripts/ground-guards` set it.
+  writes the snapshot. `scripts/merge`, `scripts/verify-seq` and `scripts/ground-guards` set it. A read
+  the index serves (below) runs both ways in one process and prints the full check's output; if the
+  index answered too, its output must be the same byte for byte, or the read fails.
   `bracken verify [--json]` re-reads and checks every object once, prints how many, and rewrites the
   snapshot; it fails, as a full check does, if any object is damaged or overwritten, and also if an
   `agents/` entry could misname an agent (one not named for its own valid name, or a second name for a key).
