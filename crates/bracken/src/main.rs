@@ -17,8 +17,11 @@ use manyroot::validation::{Assessor, Trusted, open_conflicts, open_supersessors,
 use manyroot::*;
 use serde_json::{Value, json};
 
+use intents::{INTENT_TAG, Intent, IntentRule, TOUCHES_TAG, UNTIL_TAG, intent_until, live_intents};
+
 mod brief;
 mod index;
+mod intents;
 mod listing;
 mod remote;
 mod runs;
@@ -119,6 +122,28 @@ struct PolicyArgs {
     /// as needs_recheck, and is out of the accepted layer until a pass that has seen them.
     #[arg(long)]
     follow_changes: bool,
+}
+
+/// Which live intents contend for what they intend (docs/cli.md, Intents).
+#[derive(Args)]
+struct IntentArgs {
+    /// Only these authors' intents contend (local name or public key). Repeatable. Without it, anyone's do.
+    #[arg(long = "contender", value_name = "AGENT")]
+    contenders: Vec<String>,
+    /// An intent whose expiry is more than this after now doesn't contend.
+    #[arg(long = "max-for", value_name = "DURATION", default_value = "4h", value_parser = humantime::parse_duration)]
+    max_for: std::time::Duration,
+}
+
+impl IntentArgs {
+    fn build(&self, names: &Names) -> Result<IntentRule> {
+        let contenders = if self.contenders.is_empty() {
+            None
+        } else {
+            Some(self.contenders.iter().map(|v| names.resolve(v)).collect::<Result<BTreeSet<_>>>()?)
+        };
+        Ok(IntentRule { contenders, max_for_ms: u64::try_from(self.max_for.as_millis()).unwrap_or(u64::MAX) })
+    }
 }
 
 #[derive(Subcommand)]
@@ -302,6 +327,8 @@ enum Command {
         #[command(flatten)]
         policy: PolicyArgs,
         #[command(flatten)]
+        intents: IntentArgs,
+        #[command(flatten)]
         out: Output,
     },
     /// Write an artifact's content to stdout.
@@ -351,12 +378,25 @@ enum Command {
     Brief(brief::BriefArgs),
     /// Say you're working on a contribution, so others don't start the same work: an intent claim
     /// (tagged `intent`, with its expiry) that refines it. It ends when it expires, when you retract
-    /// it, or when you relate something that implements the contribution.
+    /// it, or when you relate something that implements the contribution. When several intents are
+    /// live on one contribution, `status` and `show` mark the one that holds it (docs/cli.md, Intents).
     Intend {
         id: String,
-        /// How long the intent holds, e.g. 30m or 2h. Advisory, like every timestamp.
+        /// How long the intent holds, e.g. 30m or 2h. Advisory, like every timestamp. At most --max-for
+        /// minus 5 minutes, so a reader whose clock is a little behind still counts it.
         #[arg(long = "for", value_name = "DURATION", default_value = "1h", value_parser = humantime::parse_duration)]
         duration: std::time::Duration,
+        /// The longest intent readers count, which --for must stay 5 minutes under.
+        #[arg(long = "max-for", value_name = "DURATION", default_value = "4h", value_parser = humantime::parse_duration)]
+        max_for: std::time::Duration,
+        /// What the work will touch, recorded as `touches:<FOOTPRINT>`: 1 to 16 '/'-separated paths
+        /// joined by '+', or '*' alone. Bracken only compares them; it never reads a file.
+        #[arg(long, value_name = "FOOTPRINT")]
+        touches: Option<String>,
+        /// Replace your live intent on it with this one, keeping its rank: the new intent supersedes the
+        /// old. Refused if yours has expired or was retracted: intend afresh without --renew.
+        #[arg(long)]
+        renew: bool,
         #[command(flatten)]
         out: Output,
     },
@@ -376,6 +416,8 @@ enum Command {
         limit: usize,
         #[command(flatten)]
         policy: PolicyArgs,
+        #[command(flatten)]
+        intents: IntentArgs,
         #[command(flatten)]
         out: Output,
     },
@@ -892,40 +934,51 @@ fn run_in_store(mut s: snapshot::Refreshing, agent: Option<&str>, command: Comma
                 }
             }
         }
-        Command::Status { all, full, limit, policy, out } => {
-            print_status(&s, &policy, &StatusArgs { all, full, limit, json: out.json, agent })?
+        Command::Status { all, full, limit, policy, intents, out } => {
+            print_status(&s, &policy, &intents, &StatusArgs { all, full, limit, json: out.json, agent })?
         }
         Command::View { .. } => unreachable!("handled before opening a store"),
-        Command::Intend { id, duration, out } => {
+        Command::Intend { id, duration, max_for, touches, renew, out } => {
             let who = any_signer(&s, agent)?;
             let target = resolve(&s, &id)?;
+            // Everything is checked first, so a refused intent writes nothing.
             // RFC 3339 years have four digits, so the last expiry it can write is 9999-12-31T23:59:59Z.
             let last = std::time::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_799);
             let until =
                 std::time::SystemTime::now().checked_add(duration).filter(|t| *t <= last).with_context(|| {
                     format!("--for {} would end after the year 9999", humantime::format_duration(duration))
                 })?;
+            if let Some(e) = intents::for_fault(duration, max_for) {
+                bail!("not recorded: {e}");
+            }
+            let touches = touches
+                .map(|t| typed::touches_fault(&t).map_or(Ok(format!("{TOUCHES_TAG}{t}")), Err))
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("not recorded: --touches {e}"))?;
+            let renewed = if renew { Some(renewable(&s, who.agent_id(), &target)?) } else { None };
             let until = humantime::format_rfc3339_seconds(until).to_string();
             let statement = format!("intent: working on {} until {until}", target.short());
-            let tags = vec![INTENT_TAG.to_owned(), format!("{UNTIL_TAG}{until}")];
+            let mut tags = vec![INTENT_TAG.to_owned(), format!("{UNTIL_TAG}{until}")];
+            tags.extend(touches);
             let mut w = Writes::new(out.json);
             let intent = w.add(&mut s, &*who, Body::Claim { statement, tags })?;
-            let relation =
-                Body::Relation { from: intent, kind: RelationKind::Refines, to: target, note: String::new() };
-            match w.add(&mut s, &*who, relation) {
-                Ok(_) => w.finish(),
-                // The claim stays: the Ground is append-only. Its id is printed.
-                Err(e) => {
+            let relations = std::iter::once((RelationKind::Refines, target))
+                .chain(renewed.map(|old| (RelationKind::Supersedes, old)));
+            for (kind, to) in relations {
+                let relation = Body::Relation { from: intent, kind, to, note: String::new() };
+                if let Err(e) = w.add(&mut s, &*who, relation) {
+                    // The claim stays: the Ground is append-only. Its id is printed.
                     w.finish_failed();
                     eprintln!(
-                        "bracken: intent {intent} was recorded, but its refines relation to {target} couldn't be: \
-                         {e:#}; relate it with `bracken relate {} refines {}`",
+                        "bracken: intent {intent} was recorded, but its {kind} relation to {to} couldn't be: \
+                         {e:#}; relate it with `bracken relate {} {kind} {}`",
                         intent.short(),
-                        target.short()
+                        to.short()
                     );
                     return Ok(decide(false));
                 }
             }
+            w.finish();
         }
         Command::Sync { exec: Some(program), confirm, bounds, .. } => {
             return sync_remote(&mut s, confirm, |s| remote::sync_exec(s, &program, bounds.bounds()));
@@ -1207,14 +1260,15 @@ fn run_read(s: &Store, agent: Option<&str>, command: Command) -> Result<()> {
                 println!("{} against {}, {blocking} blocking", found.len(), prefixes[&claim]);
             }
         }
-        Command::Show { id, policy, out } => {
+        Command::Show { id, policy, intents, out } => {
             let names = Names::load(s)?;
             let policy = policy.build(&names)?;
+            let rule = intents.build(&names)?;
             let g = s.graph();
             let c = g.get(&resolve(s, &id)?).expect("resolved ids exist");
             // Only the contributions about this one are asked whether they're current, so no view of the
             // whole graph is built (task 7a3d17f979c3).
-            let page = ShowPage::new(g, &policy, &HiddenOne::new(g), c, now_ms());
+            let page = ShowPage::new(g, &policy, &HiddenOne::new(g), c, now_ms(), rule);
             if out.json {
                 print_json(&page.json(g, &names));
             } else {
@@ -1803,7 +1857,13 @@ type StatusRow<'a> = (&'a Contribution, Vec<Work<'a>>, Vec<Intent<'a>>);
 /// relation from it, whoever wrote the relation, whatever kind of contribution it is) or has a live
 /// intent on, with its implementations in queue order; claims with something needing a pass first,
 /// otherwise in causal order; and (with `all`) the current claims with neither.
-fn status_rows<'a>(g: &'a Graph, policy: &Policy, all: bool, now: u64) -> (Vec<StatusRow<'a>>, Vec<&'a Contribution>) {
+fn status_rows<'a>(
+    g: &'a Graph,
+    policy: &Policy,
+    rule: &IntentRule,
+    all: bool,
+    now: u64,
+) -> (Vec<StatusRow<'a>>, Vec<&'a Contribution>) {
     let order = g.topo_order();
     let view = CurrentView::new(g, &order);
     let mut judge = Judge::new(g, &view, policy, &order);
@@ -1835,7 +1895,7 @@ fn status_rows<'a>(g: &'a Graph, policy: &Policy, all: bool, now: u64) -> (Vec<S
                 Some(Work { claim: c, work: g.get(i).expect("related ids exist"), assessment, standing, blocked_on })
             })
             .collect();
-        let intents = live_intents(g, &view, id, now);
+        let intents = live_intents(g, &view, id, now, rule);
         if rows.is_empty() && intents.is_empty() {
             if all {
                 unimplemented.push(c);
@@ -1940,14 +2000,23 @@ fn work_json(g: &Graph, names: &Names, w: &Work, now: u64) -> Value {
 }
 
 /// `status --json`: every claim with its implementations, and the queue as id pairs, personal to `me`.
-fn status_json(g: &Graph, names: &Names, policy: &Policy, all: bool, me: Option<AgentId>, now: u64) -> Value {
-    let (implemented, unimplemented) = status_rows(g, policy, all, now);
+fn status_json(
+    g: &Graph,
+    names: &Names,
+    policy: &Policy,
+    rule: &IntentRule,
+    all: bool,
+    me: Option<AgentId>,
+    now: u64,
+) -> Value {
+    let (implemented, unimplemented) = status_rows(g, policy, rule, all, now);
     let claims: Vec<Value> = implemented
         .iter()
         .map(|(c, rows, intents)| {
             let by: Vec<Value> = rows.iter().map(|w| work_json(g, names, w, now)).collect();
+            let winner = intents.iter().find(|i| i.winner).map(|i| i.claim.id());
             let intents: Vec<Value> = intents.iter().map(|i| intent_json(g, names, i, now)).collect();
-            json!({"claim": contribution_json(g, names, c), "implemented_by": by, "intents": intents})
+            json!({"claim": contribution_json(g, names, c), "implemented_by": by, "intents": intents, "winner": winner})
         })
         .collect();
     let q = queue(g, &implemented, me);
@@ -1957,6 +2026,8 @@ fn status_json(g: &Graph, names: &Names, policy: &Policy, all: bool, me: Option<
     let unimplemented: Vec<Value> = unimplemented.iter().map(|c| contribution_json(g, names, c)).collect();
     let mut v = json!({
         "min_passes": policy.min_passes,
+        "contenders": rule.contenders,
+        "max_for_ms": rule.max_for_ms,
         "claims": claims,
         "queue": pairs(&q.rest),
         "unimplemented": unimplemented,
@@ -1979,23 +2050,24 @@ struct StatusArgs<'a> {
     agent: Option<&'a str>,
 }
 
-fn print_status(s: &Store, policy: &PolicyArgs, a: &StatusArgs) -> Result<()> {
+fn print_status(s: &Store, policy: &PolicyArgs, intents: &IntentArgs, a: &StatusArgs) -> Result<()> {
     let names = Names::load(s)?;
     let policy = policy.build(&names)?;
+    let rule = intents.build(&names)?;
     let g = s.graph();
     let now = now_ms();
     let (me, note) = caller(&names, a.agent);
     if a.json {
-        print_json(&status_json(g, &names, &policy, a.all, me, now));
+        print_json(&status_json(g, &names, &policy, &rule, a.all, me, now));
         return Ok(());
     }
     if let Some(note) = note {
         println!("{note}");
     }
     if a.full {
-        return print_full_status(g, &names, &policy, a.all, now);
+        return print_full_status(g, &names, &policy, &rule, a.all, now);
     }
-    let (implemented, unimplemented) = status_rows(g, &policy, a.all, now);
+    let (implemented, unimplemented) = status_rows(g, &policy, &rule, a.all, now);
     if implemented.is_empty() {
         println!("no current claim is implemented by anything, or has a live intent");
     }
@@ -2034,18 +2106,21 @@ fn print_status(s: &Store, policy: &PolicyArgs, a: &StatusArgs) -> Result<()> {
         .flat_map(|(c, _, intents)| intents.iter().map(move |i| (c, i)))
         .map(|(c, i)| {
             let line = format!(
-                "intent {} {} until {} ({} left) for {} {}",
+                "intent {} {} until {} ({} left){} for {} {}",
                 prefixes[&i.claim.id()],
                 names.display(&i.claim.author()),
                 i.until,
                 age(i.until_ms.saturating_sub(now)),
+                intent_marks(i, &prefixes[&i.root]),
                 prefixes[&c.id()],
                 listing::compact_text(c.body(), summary(g, c)),
             );
             listing::cap_line(terminal::printable(&line))
         })
         .collect();
-    part(Some("live intents:"), intents);
+    // The contenders line is part of the title, so it is printed exactly when the section is.
+    let title = format!("live intents:\n{}", terminal::printable(&contenders_header(&names, &rule)));
+    part(Some(&title), intents);
     if a.all {
         let idle = unimplemented.iter().map(|c| compact_line(g, &names, &prefixes, c)).collect();
         part(Some("nothing implements, or intends to:"), idle);
@@ -2079,11 +2154,14 @@ fn queue_line(g: &Graph, names: &Names, prefixes: &HashMap<ContributionId, Strin
 }
 
 /// `status --full`: each claim with every implementation and intent, one row each.
-fn print_full_status(g: &Graph, names: &Names, policy: &Policy, all: bool, now: u64) -> Result<()> {
-    let (implemented, unimplemented) = status_rows(g, policy, all, now);
+fn print_full_status(g: &Graph, names: &Names, policy: &Policy, rule: &IntentRule, all: bool, now: u64) -> Result<()> {
+    let (implemented, unimplemented) = status_rows(g, policy, rule, all, now);
     let age_ms = |c: &Contribution| now.saturating_sub(c.content().timestamp_ms);
     if implemented.is_empty() {
         println!("no current claim is implemented by anything, or has a live intent");
+    } else if implemented.iter().any(|(_, _, intents)| !intents.is_empty()) {
+        println!("{}", terminal::printable(&contenders_header(names, rule)));
+        println!();
     }
     for (n, (c, rows, intents)) in implemented.iter().enumerate() {
         if n > 0 {
@@ -2154,61 +2232,51 @@ impl Drop for PinnedNow {
     }
 }
 
-/// The tag that makes a claim an intent, and the prefix of the tag holding its expiry.
-const INTENT_TAG: &str = "intent";
-const UNTIL_TAG: &str = "until:";
-
-/// A live intent: a current claim tagged `intent`, with a tag `until:<RFC 3339 time>` still in the
-/// future, related to its target by a current `refines` relation its own author wrote, and not
-/// ended by delivery: no `implements` relation to the target by the same author that isn't causally
-/// before the intent and that its author hasn't retracted. A convention on ordinary contributions;
-/// the time is advisory.
-struct Intent<'a> {
-    claim: &'a Contribution,
-    until: String,
-    until_ms: u64,
-}
-
-/// The live intents on `target`, oldest first.
-fn live_intents<'a>(g: &'a Graph, view: &impl Hidden, target: &ContributionId, now: u64) -> Vec<Intent<'a>> {
-    let relations = |kind: RelationKind| {
-        g.referrers(target).filter_map(move |r| match r.body() {
-            Body::Relation { from, kind: k, to, .. } if *k == kind && to == target => Some((r, *from)),
+/// The intent `intend --renew` supersedes: `me`'s one live intent on `target`, by this clock. Refused,
+/// writing nothing, when there is none, as when it expired or was retracted, or when there are several: the
+/// renewal keeps the old intent's rank, which a lapsed intent no longer has (brief-and-intents.md 3.4).
+fn renewable(s: &Store, me: AgentId, target: &ContributionId) -> Result<ContributionId> {
+    let g = s.graph();
+    let view = HiddenOne::new(g);
+    let now = now_ms();
+    let intents = live_intents(g, &view, target, now, &IntentRule::default());
+    let live: Vec<ContributionId> = intents.iter().filter(|i| i.claim.author() == me).map(|i| i.claim.id()).collect();
+    match live[..] {
+        [one] => return Ok(one),
+        [] => {}
+        _ => bail!(
+            "not recorded: you hold {} live intents on {}; retract all but one, then renew it",
+            live.len(),
+            target.short()
+        ),
+    }
+    // Why not: from the latest intent of `me`'s on it.
+    let latest = g
+        .referrers(target)
+        .filter_map(|r| match r.body() {
+            Body::Relation { from, kind: RelationKind::Refines, to, .. } if to == target && r.author() == me => {
+                g.get(from).filter(|c| c.author() == me && intent_until(c).is_some()).map(|c| (c, r))
+            }
             _ => None,
         })
-    };
-    let mut intents: Vec<Intent> = relations(RelationKind::Refines)
-        .filter(|(r, _)| !view.is_hidden(&r.id()))
-        .filter_map(|(r, from)| {
-            // Current already: a relation that refers to a hidden (retracted, superseded) claim is hidden too.
-            let claim = g.get(&from)?;
-            if r.author() != claim.author() {
-                return None;
+        .max_by_key(|(c, _)| (c.content().timestamp_ms, c.id()));
+    let fresh = "intend afresh, without --renew";
+    match latest {
+        None => bail!("not recorded: you hold no intent on {} to renew; {fresh}", target.short()),
+        Some((c, r)) if g.is_retracted(&c.id()) || g.is_retracted(&r.id()) => {
+            bail!("not recorded: your intent {} on {} was retracted; {fresh}", c.id().short(), target.short())
+        }
+        Some((c, _)) => match intent_until(c) {
+            Some((until, ms)) if ms <= now => {
+                bail!("not recorded: your intent {} on {} expired at {until}; {fresh}", c.id().short(), target.short())
             }
-            let (until, until_ms) = intent_until(claim)?;
-            // Only the delivery relation's own retraction undoes it, not what happens to the
-            // contribution it relates, which someone else may have written.
-            let delivered = relations(RelationKind::Implements).any(|(d, _)| {
-                d.author() == claim.author() && !g.is_retracted(&d.id()) && !g.is_ancestor(&d.id(), &claim.id())
-            });
-            (until_ms > now && !delivered).then(|| Intent { claim, until: until.to_owned(), until_ms })
-        })
-        .collect();
-    intents.sort_by_key(|i| (i.claim.content().timestamp_ms, i.claim.id()));
-    intents.dedup_by_key(|i| i.claim.id());
-    intents
-}
-
-/// An intent claim's expiry, as written and in milliseconds since the Unix epoch: `None` unless `c`
-/// is a claim tagged `intent` with a parseable `until:` tag.
-fn intent_until(c: &Contribution) -> Option<(&str, u64)> {
-    let Body::Claim { tags, .. } = c.body() else { return None };
-    if !tags.iter().any(|t| t == INTENT_TAG) {
-        return None;
+            _ => bail!(
+                "not recorded: your intent {} on {} has ended (delivered or superseded); {fresh}",
+                c.id().short(),
+                target.short()
+            ),
+        },
     }
-    let until = tags.iter().find_map(|t| t.strip_prefix(UNTIL_TAG))?;
-    let at = humantime::parse_rfc3339(until).ok()?;
-    Some((until, at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64))
 }
 
 /// Whether `c` is an intent, live or not: it has an expiry, and its own author relates it to
@@ -2222,25 +2290,59 @@ fn is_intent(g: &Graph, view: &CurrentView, c: &Contribution) -> bool {
         })
 }
 
+/// A live intent, with its root, whether it holds its target, and why it doesn't contend if it doesn't
+/// (docs/cli.md, Intents).
 fn intent_json(g: &(impl Facts + ?Sized), names: &Names, i: &Intent, now: u64) -> Value {
     let mut v = contribution_json(g, names, i.claim);
     v["until"] = json!(i.until);
     v["until_ms"] = json!(i.until_ms);
     v["age_ms"] = json!(now.saturating_sub(i.claim.content().timestamp_ms));
+    v["root"] = json!(i.root);
+    v["winner"] = json!(i.winner);
+    v["ignored"] = json!(i.ignored.map(intents::Ignored::label));
+    v["touches"] = json!(intents::intent_touches(i.claim));
     v
 }
 
-/// A live intent's row: its id, author, age and expiry.
+/// Which authors' intents contend, for a header: `contenders: any author` without `--contender`.
+fn contenders_header(names: &Names, rule: &IntentRule) -> String {
+    match &rule.contenders {
+        None => "contenders: any author".to_owned(),
+        Some(c) => {
+            let c: Vec<String> = c.iter().map(|a| names.display(a)).collect();
+            format!("contenders: {}", c.join(", "))
+        }
+    }
+}
+
+/// What follows a live intent's expiry: `[winner]` for the one that holds its target, `[ignored: <why>]`
+/// for one that doesn't contend, and `renews <root>` when it ranks by an intent it renews, `root` naming it.
+fn intent_marks(i: &Intent, root: &str) -> String {
+    let mut out = String::new();
+    if i.winner {
+        out.push_str(" [winner]");
+    }
+    if let Some(why) = i.ignored {
+        out.push_str(&format!(" [ignored: {}]", why.label()));
+    }
+    if i.root != i.claim.id() {
+        out.push_str(&format!(" renews {root}"));
+    }
+    out
+}
+
+/// A live intent's row: its id, author, age and expiry, and its marks.
 fn intent_line(names: &Names, i: &Intent, now: u64) -> String {
     format!(
-        "  {:<10}  {}  {:<8}  {:<12}  {:>4} ago  until {} ({} left)",
+        "  {:<10}  {}  {:<8}  {:<12}  {:>4} ago  until {} ({} left){}",
         "intent",
         i.claim.id().short(),
         "claim",
         names.display(&i.claim.author()),
         age(now.saturating_sub(i.claim.content().timestamp_ms)),
         i.until,
-        age(i.until_ms.saturating_sub(now))
+        age(i.until_ms.saturating_sub(now)),
+        intent_marks(i, &i.root.short()),
     )
 }
 
@@ -2724,24 +2826,33 @@ fn contribution_json(g: &(impl Facts + ?Sized), names: &Names, c: &Contribution)
 }
 
 /// What `show` prints, however it was worked out: the contribution, its assessment, everything referring
-/// to it in the graph's referrer order, and its live intents at `now`.
+/// to it in the graph's referrer order, and its live intents at `now` under `rule`, the winner marked.
 struct ShowPage<'a> {
     c: &'a Contribution,
     assessment: Option<Assessment>,
     referrers: Vec<&'a Contribution>,
     intents: Vec<Intent<'a>>,
     now: u64,
+    rule: IntentRule,
 }
 
 impl<'a> ShowPage<'a> {
     /// `view` is the replica's current view, which a caller answering many requests works out once.
-    fn new(g: &'a Graph, policy: &Policy, view: &impl Hidden, c: &'a Contribution, now: u64) -> ShowPage<'a> {
+    fn new(
+        g: &'a Graph,
+        policy: &Policy,
+        view: &impl Hidden,
+        c: &'a Contribution,
+        now: u64,
+        rule: IntentRule,
+    ) -> ShowPage<'a> {
         ShowPage {
             c,
             assessment: policy.assess(g, &c.id()),
             referrers: g.referrers(&c.id()).collect(),
-            intents: live_intents(g, view, &c.id(), now),
+            intents: live_intents(g, view, &c.id(), now, &rule),
             now,
+            rule,
         }
     }
 
@@ -2751,6 +2862,9 @@ impl<'a> ShowPage<'a> {
         v["assessment"] = json!(self.assessment);
         v["referrers"] = self.referrers.iter().map(|r| contribution_json(g, names, r)).collect();
         v["intents"] = self.intents.iter().map(|i| intent_json(g, names, i, self.now)).collect();
+        v["winner"] = json!(self.intents.iter().find(|i| i.winner).map(|i| i.claim.id()));
+        v["contenders"] = json!(self.rule.contenders);
+        v["max_for_ms"] = json!(self.rule.max_for_ms);
         v
     }
 
@@ -2759,6 +2873,7 @@ impl<'a> ShowPage<'a> {
         if !self.intents.is_empty() {
             println!();
             println!("live intents:");
+            println!("{}", terminal::printable(&contenders_header(names, &self.rule)));
             for i in &self.intents {
                 println!("{}", terminal::printable(&intent_line(names, i, self.now)));
             }
@@ -2768,8 +2883,16 @@ impl<'a> ShowPage<'a> {
 
 /// `show --json` from the graph. `view` is the replica's current view, which a caller answering many
 /// requests works out once.
-fn show_json(g: &Graph, names: &Names, policy: &Policy, view: &impl Hidden, c: &Contribution, now: u64) -> Value {
-    ShowPage::new(g, policy, view, c, now).json(g, names)
+fn show_json(
+    g: &Graph,
+    names: &Names,
+    policy: &Policy,
+    view: &impl Hidden,
+    c: &Contribution,
+    now: u64,
+    rule: &IntentRule,
+) -> Value {
+    ShowPage::new(g, policy, view, c, now, rule.clone()).json(g, names)
 }
 
 /// `accepted --json`: the accepted layer under `policy`, and its conflicts.
@@ -3052,7 +3175,7 @@ mod tests {
         }
         let policy = Policy::default();
         let start = std::time::Instant::now();
-        let (rows, _) = status_rows(&g, &policy, false, ts);
+        let (rows, _) = status_rows(&g, &policy, &IntentRule::default(), false, ts);
         let works: Vec<&Work> = rows.iter().filter(|(c, _, _)| c.id() == goal).flat_map(|(_, ws, _)| ws).collect();
         assert_eq!(works.len(), w);
         assert!(works.iter().all(|w| w.standing == Standing::Blocked && w.blocked_on == [need]));

@@ -168,23 +168,26 @@ fn run(dir: &Path, ix: &Ix, agent: Option<&str>, command: &Command) -> Result<bo
             let prefixes = (*compact && !out.json).then(|| prefixes(r, &heads)).transpose()?;
             print_heads(ix, &names, &heads, prefixes.as_ref(), out.json);
         }
-        Command::Show { id, policy, out } => {
+        Command::Show { id, policy, intents, out } => {
             let Ok(policy) = policy.build(&names) else { return Ok(false) };
+            let Ok(rule) = intents.build(&names) else { return Ok(false) };
             let Some(id) = r.resolve_prefix(id)? else { return Ok(false) };
             let c = r.contribution(&id)?;
             let now = now_ms();
             let referrers: Vec<Contribution> =
                 r.referrers(&id)?.iter().map(|o| r.contribution(&o.id)).collect::<Result<_>>()?;
-            let intents = live_intents(r, &id, now)?;
+            let live = live_intents(r, &id, now)?;
+            let mut intents: Vec<Intent> =
+                live.iter().map(|(claim, until, until_ms)| Intent::new(claim, until.clone(), *until_ms)).collect();
+            // The same rule as the full path's, on the same facts, read from the index.
+            crate::intents::rank(&mut intents, &id, now, &rule, r)?;
             let page = ShowPage {
                 c: &c,
                 assessment: assess(r, &policy, &id)?,
                 referrers: referrers.iter().collect(),
-                intents: intents
-                    .iter()
-                    .map(|(claim, until, until_ms)| Intent { claim, until: until.clone(), until_ms: *until_ms })
-                    .collect(),
+                intents,
                 now,
+                rule,
             };
             if out.json {
                 print_json(&page.json(ix, &names));
@@ -287,7 +290,8 @@ fn by_others(r: &Reader, c: &Contribution) -> Result<Vec<(ContributionId, AgentI
     Ok(out)
 }
 
-/// `crate::live_intents`, from the index: each claim, its `until:` as written, and in milliseconds.
+/// `crate::live_intents`' live set, from the index, before the winner rule ([`crate::intents::rank`]): each
+/// claim, its `until:` as written, and in milliseconds.
 fn live_intents(r: &Reader, target: &ContributionId, now: u64) -> Result<Vec<(Contribution, String, u64)>> {
     let delivered_by: Vec<_> = r.relations_to(target, RelationKind::Implements)?;
     let mut intents: Vec<(Contribution, String, u64)> = Vec::new();
@@ -378,4 +382,23 @@ fn base(r: &Reader, policy: &Policy, id: &ContributionId) -> Result<Option<Asses
         Status::Pending
     };
     Ok(Some(Assessment { id: *id, status, passes, fails, superseded_by: vec![], changes: vec![] }))
+}
+
+/// The winner rule's reads, from the index ([`crate::intents::rank`]).
+impl crate::intents::IntentFacts for Reader {
+    fn contribution(&self, id: &ContributionId) -> Result<Option<Contribution>> {
+        self.find(id)?.map(|_| Reader::contribution(self, id)).transpose()
+    }
+
+    fn referrers(&self, id: &ContributionId) -> Result<Vec<Contribution>> {
+        Reader::referrers(self, id)?.iter().map(|o| Reader::contribution(self, &o.id)).collect()
+    }
+
+    fn is_retracted(&self, id: &ContributionId) -> Result<bool> {
+        Reader::is_retracted(self, id)
+    }
+
+    fn is_ancestor(&self, a: &ContributionId, b: &ContributionId) -> Result<bool> {
+        Reader::is_ancestor(self, a, b)
+    }
 }
