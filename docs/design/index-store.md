@@ -443,8 +443,8 @@ store, once per object for every `Store` write: it tripled the test table's
 time in the box with fsync contention, for no gain, since nothing but the index
 needs the entry to be durable.
 
-**What it costs, and PR 3's first change** (question `a9016692b85e`, decision
-`3cacdd00ad77`). Keeping the index on every command costs, in release builds on
+**What it costs, and options A and B** (question `a9016692b85e`, decision
+`3cacdd00ad77`; measured in PR 3a). Keeping the index on every command costs, in release builds on
 a small Ground, about 6 ms more CPU per write (8.9 against 15.2 ms) and about
 3.5 ms per read (8.4 against 11.9 ms). Of a read's share, opening the index
 and its WAL is about 1 ms, the 256 shard stats and the clock about 1.2 ms, and
@@ -452,18 +452,27 @@ the reconcile about 1 ms; a write's refresh opens a second connection and
 syncs.
 In the test table the larger cost is the directory fsyncs above, which main
 never makes: on ext4 each is a journal commit that parallel tests queue
-behind. Paired runs on one box put PR 2's nextest time at 1.3 to 1.6 times
-main's. PR 3, which moves reads onto the index, measures two changes first,
-each against main in paired runs, with the target that the table's nextest
-time is within 20% of main's:
+behind. PR 2's paired runs on one box put its nextest time at 1.32 to 1.68
+times main's (handling note `6e7cf0dfd0bb`). PR 3a measured two changes, each
+against main in paired runs, with the target that the table's nextest time is
+within 20% of main's:
 
 - **(A) A write's refresh doesn't index.** The write leaves its shard dirty,
   and the next open's refresh indexes it and syncs each dirty shard once,
-  however many writes came before. Writes come back near main's cost, and
-  reads pay the syncs, batched. This changes the write order above.
+  however many writes came before. This changes the write order above.
 - **(B) Only commands that read from the index refresh it**, with writes,
-  `verify` and the full check: in PR 3 that is the reads moved onto it,
-  which then skip the full open (about 3 ms of a read today).
+  `verify` and the full check.
+
+Neither is adopted. On two boxes, each running every variant with the order
+reversed between them, against main from just before the index (0e4d153d4),
+the nextest time in seconds was: main 256 and 281, PR 3a's head 265 and 303
+(4–8% over), A 304 and 264, B 293 and 269. Against today's main, which has
+the index, on two more boxes: main 1,217 and 433, the head 1,264 and 456, A
+1,324 and 491, B 1,696 and 455, A and B together 464 on the second. A run's
+place in its box's order moves it more than either option does (one box
+slowed at every run), A was slower than the head on three boxes of four,
+and B's gain is within the noise. The head is within the 20% target, so the
+write order stays, and 3b revisits B only as part of serving reads.
 
 A single `syncfs` per commit on Linux in place of per-path fsyncs was measured
 no faster, and isn't pursued.
