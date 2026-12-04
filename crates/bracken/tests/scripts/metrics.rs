@@ -566,10 +566,11 @@ fn metrics_reviews_counts_only_live_records() {
     assert_eq!(report.lines().count(), 7, "{report}");
 }
 
-/// --reviews stays linear on long Ground text (findings 748a1bed6afa, e59772be2e46, 96f7365f6008): a pr
-/// statement of 'class: foo ' repeated about 480 KB and a review method of 'review ' repeated about 490 KB,
-/// each on a dual-reviewed head with a confirmed finding. Round 2's global class match took about 20 s on half
-/// that statement and grows with its square, so a bound well above a linear run's time catches it.
+/// --reviews stays linear on long Ground text (findings 748a1bed6afa, e59772be2e46, 96f7365f6008): eight pr
+/// claims whose statements repeat 'class: foo ' for about 120 KB, and two review methods repeating 'review ' as
+/// long (Linux refuses one argument over 128 KB, so the text is spread over several), each pr with a confirmed
+/// finding. Round 2's global class match took about 6 s on each such statement here (it grows with the square
+/// of the length), so a bound well above a linear run's time catches it.
 #[test]
 fn metrics_reviews_is_linear_on_long_text() {
     let metrics = repo_root().join("scripts/metrics");
@@ -578,19 +579,25 @@ fn metrics_reviews_is_linear_on_long_text() {
     for who in ["manager", "builder", "reviewer", "security"] {
         bk(&dir, &["id", "new", who]);
     }
-    let long_class = format!("PR #1 a @ 1111: {}Class: storage", "class: foo ".repeat(44_000));
-    let long_review = "review ".repeat(70_000);
-    let classed = bk(&dir, &["claim", &long_class, "--tag", "pr", "--as", "builder"]);
-    let reviewed = bk(&dir, &["claim", "PR #2 b @ 2222: Class: protocol", "--tag", "pr", "--as", "builder"]);
-    for p in [&classed, &reviewed] {
-        bk(&dir, &["evidence", p, "pass", "--method", "security review (claude-opus-5-5) @ x", "--as", "security"]);
-    }
-    bk(&dir, &["evidence", &classed, "pass", "--method", "independent review (gemini-4-neon) @ x", "--as", "reviewer"]);
-    bk(&dir, &["evidence", &reviewed, "pass", "--method", &format!("{long_review} @ x"), "--as", "reviewer"]);
-    for p in [&classed, &reviewed] {
+    let finding = |on: &str| {
         let f = bk(&dir, &["claim", "a.rs:1 low: x", "--tag", "finding", "--as", "reviewer"]);
-        bk(&dir, &["relate", &f, "contradicts", p, "--as", "reviewer"]);
+        bk(&dir, &["relate", &f, "contradicts", on, "--as", "reviewer"]);
         bk(&dir, &["evidence", &f, "pass", "--method", "triage", "--as", "manager"]);
+    };
+    let long_class = "class: foo ".repeat(11_000);
+    for n in 0..8 {
+        let p = bk(
+            &dir,
+            &["claim", &format!("PR #{n} a @ 1111: {long_class}Class: storage"), "--tag", "pr", "--as", "builder"],
+        );
+        finding(&p);
+    }
+    let long_review = format!("{} @ x", "review ".repeat(17_000));
+    for n in 0..2 {
+        let p = bk(&dir, &["claim", &format!("PR #1{n} b @ 2222: Class: protocol"), "--tag", "pr", "--as", "builder"]);
+        bk(&dir, &["evidence", &p, "pass", "--method", "security review (claude-opus-5-5) @ x", "--as", "security"]);
+        bk(&dir, &["evidence", &p, "pass", "--method", &long_review, "--as", "reviewer"]);
+        finding(&p);
     }
     let start = std::time::Instant::now();
     let out = run(&dir, "scripts/metrics", &["--reviews", "--all", "--json"]);
@@ -598,10 +605,9 @@ fn metrics_reviews_is_linear_on_long_text() {
     assert!(out.status.success(), "{}", text(&out));
     let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let r = &got["reviews"];
-    assert_eq!(r["by_class"]["storage"]["real"], 1, "{r}");
-    assert_eq!(r["by_class"]["protocol"]["real"], 1, "{r}");
-    assert_eq!(r["by_model"]["gemini-4-neon"]["real"], 1, "{r}");
-    assert_eq!(r["by_model"]["unknown"]["real"], 1, "{r}");
+    assert_eq!(r["by_class"]["storage"]["real"], 8, "{r}");
+    assert_eq!(r["by_class"]["protocol"]["real"], 2, "{r}");
+    assert_eq!(r["by_model"]["unknown"]["real"], 10, "{r}");
     assert_eq!(r["dual_review"]["dual_reviewed_heads"], 2, "{r}");
-    assert!(took < std::time::Duration::from_secs(30), "metrics --reviews took {took:?} on long text");
+    assert!(took < std::time::Duration::from_secs(20), "metrics --reviews took {took:?} on long text");
 }
