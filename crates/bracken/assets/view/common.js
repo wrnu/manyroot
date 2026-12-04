@@ -36,10 +36,11 @@ const Bracken = (() => {
   }
 
   // Invisible format characters (all Unicode Default_Ignorable_Code_Point — bidi, zero-width, BOM,
-  // variation selectors including U+E0100-E01EF, Hangul fillers, Unicode tags) and C0/C1 controls other
-  // than \t and \n: shown() replaces each with a visible marker before plain() would strip or hide them.
+  // variation selectors including U+E0100-E01EF, Hangul fillers, Unicode tags), line/paragraph
+  // separators (U+2028-2029), and C0/C1 controls other than \t and \n: shown() replaces each with a
+  // visible marker before plain() would strip or hide them.
   const INVISIBLE = new RegExp(
-    "\\p{Default_Ignorable_Code_Point}|[\\u00ad\\u061c\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2069\\ufeff]|[\\u{e0000}-\\u{e007f}]|[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]",
+    "\\p{Default_Ignorable_Code_Point}|[\\u00ad\\u061c\\u180e\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2069\\ufeff]|[\\u{e0000}-\\u{e007f}]|[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]",
     "gu"
   );
   const SHOWN_SPAN_LIMIT = 256;
@@ -143,6 +144,13 @@ const Bracken = (() => {
     const line = plain(value || "").split(LINE_BREAK)[0];
     const chars = Array.from(line);
     return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : line;
+  }
+
+  /** First line cut to `max` code points and passed through shown() so invisible/bidi/separator chars are marked. */
+  function shownLine(value, max = 160) {
+    const line = String(value === null || value === undefined ? "" : value).split(/\r\n|\n|\r/)[0];
+    const chars = Array.from(line);
+    return shown(chars.length > max ? chars.slice(0, max - 1).join("") + "…" : line);
   }
 
   // ---- Theme ----
@@ -361,6 +369,6 @@ const Bracken = (() => {
     return motionQuery.matches;
   }
 
-  return { h, s, attr, bdi, text, shown, firstLine, theme, setTheme, themeButton, token, ink, SHAPES, STROKED, look, drawKnot, svgKnot, knotIcon,
+  return { h, s, attr, bdi, text, shown, shownLine, firstLine, theme, setTheme, themeButton, token, ink, SHAPES, STROKED, look, drawKnot, svgKnot, knotIcon,
     agentName, headings, clock, day, ago, KIND_WORD, reducedMotion };
 })();

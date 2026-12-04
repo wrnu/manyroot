@@ -57,6 +57,18 @@ class MockNode {
     this.append(...nodes);
   }
   addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  dispatch(ev, event = {}) {
+    for (const fn of this.listeners[ev] || []) fn(event);
+  }
+  querySelector(sel) {
+    const cls = sel.startsWith(".") ? sel.slice(1) : null;
+    for (const n of this.walk()) {
+      if (n === this) continue;
+      if (cls && n.className.split(/\s+/).includes(cls)) return n;
+      if (!cls && n.tag === sel) return n;
+    }
+    return null;
+  }
   *walk() {
     yield this;
     for (const c of this.children) yield* c.walk();
@@ -94,7 +106,7 @@ function makeTrackCanvas() {
   return el;
 }
 
-async function runRoot(subjectKind) {
+async function runRoot(subjectKind, artOpts = {}) {
   const byId = new Map();
   const reg = (id, tag = "div") => {
     const n = tag === "canvas" ? makeTrackCanvas() : new MockNode(tag);
@@ -115,15 +127,20 @@ async function runRoot(subjectKind) {
   const subId = hexId(42);
   const evId = hexId(43);
   const t0 = 1793000000000;
+  const artName = artOpts.name ?? "docs/vi\u200bsion\u202e.md";
+  const artMedia = artOpts.media_type ?? "text/markdown";
+  const artSize = artOpts.size ?? 1200;
+  const artText = "text" in artOpts ? artOpts.text : "<script>alert(1)</script>\nLine\u200b\u202e\u2028\u2029end";
+  const artTruncated = Boolean(artOpts.text_truncated);
   const ground = {
     ground: hexId(999),
-    name: "root-check",
+    name: "root\u2028check",
     now_ms: t0 + 60000,
     contributions: 2,
     heads: [evId],
     cursor: evId,
     policy: { min_passes: 1, validators: [] },
-    agents: [{ agent: agentKey, name: "builder", contributions: 2, first_ms: t0, last_ms: t0 + 10000 }],
+    agents: [{ agent: agentKey, name: "buil\u2029der", contributions: 2, first_ms: t0, last_ms: t0 + 10000 }],
   };
   const rootResp = {
     now_ms: t0 + 60000,
@@ -131,22 +148,37 @@ async function runRoot(subjectKind) {
       id: subId,
       kind: subjectKind,
       author: agentKey,
-      author_name: "builder",
+      author_name: "buil\u2029der",
       timestamp_ms: t0,
       retracted: false,
       body: subjectKind === "artifact"
-        ? { name: "docs/vi\u200bsion\u202e.md", media_type: "text/markdown", size: 1200, text: "# Vision" }
+        ? { name: artName, media_type: artMedia, size: artSize }
         : { statement: "A test claim", tags: [] },
       assessment: { id: subId, status: "accepted", passes: [{ id: evId }], fails: [], superseded_by: [] },
     },
     intents: [],
     implementations: [],
     evidence: [
-      { id: evId, author: agentKey, author_name: "builder", timestamp_ms: t0 + 10000, verdict: "pass", method: "check", counted: true, retracted: false },
+      { id: evId, author: agentKey, author_name: "buil\u2029der", timestamp_ms: t0 + 10000, verdict: "pass", method: "check", counted: true, retracted: false },
     ],
     refinements: [],
     rivals: [],
     lineage: { replaces: [], replaced_by: [] },
+  };
+  const contribResp = {
+    id: subId,
+    kind: subjectKind,
+    author: agentKey,
+    author_name: "buil\u2029der",
+    timestamp_ms: t0,
+    retracted: false,
+    body: {
+      name: artName,
+      media_type: artMedia,
+      size: artSize,
+      text: artText,
+      ...(artTruncated ? { text_truncated: true } : {}),
+    },
   };
 
   const sandbox = {
@@ -164,6 +196,7 @@ async function runRoot(subjectKind) {
     fetch: async (url) => {
       if (url === "/api/ground") return { ok: true, status: 200, json: async () => ground };
       if (url === `/api/root/${subId}`) return { ok: true, status: 200, json: async () => rootResp };
+      if (url === `/api/contribution/${subId}`) return { ok: true, status: 200, json: async () => contribResp };
       return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
     },
     document: {
@@ -200,30 +233,69 @@ async function main() {
   assert(artShapes.includes(art.Bracken.SHAPES.artifact), "central knot in Root view must use artifact nodule shape");
   assert(!artShapes.includes(art.Bracken.SHAPES.claim), "central knot in Root view for an artifact must not use claim seed shape");
   assert(!artStage.textContent.includes("nothing implements it yet"), `artifact Root view must omit 'nothing implements it yet', got: ${artStage.textContent}`);
-  const firstArtLi = artStory.children[0];
+  const firstArtLi = artStory.children.find((li) => !li.className.includes("artifact-preview-item"));
+  assert(firstArtLi, "missing initial artifact story entry");
   assert(firstArtLi.textContent.includes("added the artifact"), `expected initial artifact story entry 'added the artifact', got: ${firstArtLi.textContent}`);
   const firstArtPaths = [...firstArtLi.walk()].filter((n) => n.tag === "path" && n.attrs.d).map((n) => n.attrs.d);
   assert(firstArtPaths.includes(art.Bracken.SHAPES.artifact), "initial story icon for artifact must use artifact nodule shape");
   assert(artStory.textContent.includes("on the artifact"), `expected evidence story entry 'on the artifact', got: ${artStory.textContent}`);
-  // Hidden characters (U+200B, U+202E) in the artifact name must be visibly marked via B.shown, never dropped or left invisible.
+  // Hidden characters (U+200B, U+202E, U+2028, U+2029) in title, ground name, and byline must be visibly marked via B.shown.
   const stmt = art.byId.get("statement");
   const titleMarks = [...stmt.walk()].filter((n) => n.className === "invisible").map((n) => n.textContent);
   assert(titleMarks.includes("U+200B"), `artifact title must mark U+200B via B.shown, got marks: ${JSON.stringify(titleMarks)}`);
   assert(titleMarks.includes("U+202E"), `artifact title must mark U+202E via B.shown, got marks: ${JSON.stringify(titleMarks)}`);
   assert(!stmt.textContent.includes("\u200b") && !stmt.textContent.includes("\u202e"), "raw hidden characters must not reach title DOM");
+  const gMarks = [...art.byId.get("ground-name").walk()].filter((n) => n.className === "invisible").map((n) => n.textContent);
+  assert(gMarks.includes("U+2028") && !art.byId.get("ground-name").textContent.includes("\u2028"), "ground-name must mark U+2028");
+  const byMarks = [...art.byId.get("byline").walk()].filter((n) => n.className === "invisible").map((n) => n.textContent);
+  assert(byMarks.includes("U+2029") && !art.byId.get("byline").textContent.includes("\u2029"), "byline must mark U+2029");
 
-  // 2. Claim in Root view (regression guard): central knot is claim seed, story says "wrote it" + "on the claim",
-  // and "nothing implements it yet" still appears when implementations is empty.
+  // 2. Root-view artifact preview: collapsed by default, bounded B.shown content on expand, truncation/binary/empty states named.
+  const toggle = artStory.querySelector(".preview-toggle");
+  assert(toggle, "artifact Root view must render collapsible .preview-toggle");
+  assert.strictEqual(toggle.getAttribute("aria-pressed"), "false", "artifact preview in Root view must start collapsed");
+  assert.strictEqual(artStory.querySelector(".artifact-preview"), null, "collapsed artifact preview must not render body");
+  assert(artStory.textContent.includes("text/markdown") && artStory.textContent.includes("1.2 KiB"), `expected media type and formatted size in preview meta: ${artStory.textContent}`);
+  toggle.dispatch("click", {});
+  const prevBox = artStory.querySelector(".artifact-preview");
+  assert(prevBox, "clicking Show content must expand .artifact-preview");
+  assert.strictEqual(artStory.querySelector(".preview-toggle").getAttribute("aria-pressed"), "true");
+  assert(prevBox.textContent.includes("<script>alert(1)</script>"), "hostile HTML must render strictly as text");
+  assert.strictEqual([...prevBox.walk()].filter((n) => n.tag === "script").length, 0, "preview must never create <script> elements");
+  const prevMarks = [...prevBox.walk()].filter((n) => n.className === "invisible").map((n) => n.textContent);
+  for (const want of ["U+200B", "U+202E", "U+2028", "U+2029"]) {
+    assert(prevMarks.includes(want), `Root artifact preview must mark ${want}, got: ${JSON.stringify(prevMarks)}`);
+  }
+  assert(!/[\u200b\u202e\u2028\u2029]/.test(prevBox.textContent), "raw hidden chars must not reach Root artifact preview DOM");
+
+  // 2b. Truncated (oversized > 64 KiB) text artifact names the 64 KiB cap when expanded.
+  const trunc = await runRoot("artifact", { size: 90000, text: "hello", text_truncated: true });
+  trunc.byId.get("story").querySelector(".preview-toggle").dispatch("click", {});
+  assert(trunc.byId.get("story").textContent.includes("64 KiB"), "truncated artifact must note the 64 KiB cap");
+
+  // 2c. Binary artifact (text: null) names binary content and renders no toggle.
+  const bin = await runRoot("artifact", { media_type: "application/octet-stream", size: 512, text: null });
+  assert.strictEqual(bin.byId.get("story").querySelector(".preview-toggle"), null, "binary artifact must not render toggle");
+  assert(bin.byId.get("story").textContent.includes("Binary content"), "binary artifact must state preview is unavailable");
+
+  // 2d. Empty artifact (text: "") names empty artifact and renders no toggle.
+  const empty = await runRoot("artifact", { media_type: "text/plain", size: 0, text: "" });
+  assert.strictEqual(empty.byId.get("story").querySelector(".preview-toggle"), null, "empty artifact must not render toggle");
+  assert(empty.byId.get("story").textContent.includes("Empty artifact (0 bytes)"), "empty artifact must say Empty artifact (0 bytes)");
+
+  // 3. Claim in Root view (regression guard): central knot is claim seed, story says "wrote it" + "on the claim",
+  // no artifact preview item, and "nothing implements it yet" still appears when implementations is empty.
   const cl = await runRoot("claim");
   const clStage = cl.byId.get("stage");
   const clStory = cl.byId.get("story");
   const clShapes = [...clStage.walk()].filter((n) => n.tag === "path" && n.attrs.d).map((n) => n.attrs.d);
   assert(clShapes.includes(cl.Bracken.SHAPES.claim), "central knot in Root view for a claim must use claim seed shape");
   assert(clStage.textContent.includes("nothing implements it yet"), "claim Root view with no implementations must still show 'nothing implements it yet'");
+  assert.strictEqual(clStory.querySelector(".artifact-preview-item"), null, "claim Root view must not render artifact preview item");
   assert(clStory.children[0].textContent.includes("wrote it"), "claim initial story entry must stay 'wrote it'");
   assert(clStory.textContent.includes("on the claim"), "claim evidence story entry must stay 'on the claim'");
 
-  console.log("OK: Root view renders artifacts with nodule shape, artifact story wording, and no 'nothing implements it yet' (claims unchanged).");
+  console.log("OK: Root view renders artifacts with nodule shape, story wording, bounded collapsible B.shown preview (text/truncated/binary/empty), and no 'nothing implements it yet' (claims unchanged).");
 }
 
 main().catch((err) => {
