@@ -56,22 +56,26 @@
 # finding precision by reviewer, model, severity and change class, and the overlap of the two reviews on
 # pr heads both reviewed. With --json it adds the same as the object's 'reviews' key, leaving every other key
 # as it is. Its window is the week, or with --all the Ground's whole history (--all widens only 'reviews';
-# the week's keys stay the week's). --post takes neither. Findings are those written in the window, and each
-# is real, rejected or untriaged by the manager's latest evidence on it, as findings_real counts them;
-# precision is real / (real + rejected), to three places, or null with neither:
+# the week's keys stay the week's). --post takes neither. It reads only live records: a retracted finding,
+# pr claim, contradicts relation or evidence is left out. Findings are those written in the window, and each
+# is real, rejected or untriaged by the manager's latest live evidence on it; precision is
+# real / (real + rejected), to three places, or null with neither. A review is evidence whose method's first
+# 200 characters name the word review, in any case:
 #
 #   by_reviewer   the finding's author: reviewer, security, or other
-#   by_model      the model in the finding author's latest live review evidence on the pr claim the finding
-#                 contradicts, the '(...)' after 'review' in its method ('independent review (gemini-4-neon)
-#                 @ <sha>' gives gemini-4-neon), lowercased; else unknown
+#   by_model      the model in the finding author's latest review on the pr claim the finding contradicts, the
+#                 '(...)' after 'review' in its method ('independent review (gemini-4-neon) @ <sha>' gives
+#                 gemini-4-neon), lowercased, if it is up to 64 letters, digits, '.', '_', '-' or spaces;
+#                 else unknown
 #   by_severity   critical, high, medium, low or unknown: a typed finding's severity key, else its statement's
 #                 'severity <word>', else the first such word in its first 240 characters (minor, trivial and
 #                 nit read as low)
-#   by_class      the contradicted pr claim's typed class key, else a 'Class: <class>' in its statement naming
+#   by_class      the contradicted pr claim's typed class key (if printable, as for a model), else a 'Class:
+#                 <class>' (any case) in its statement naming
 #                 one of docs, process, cli, library, merge-gate (tooling), crypto, protocol, storage,
 #                 research; else unknown
-#   dual_review   pr claims written in the window with live (unretracted) evidence from both reviewer and
-#                 security whose method says review: dual_reviewed_heads; of those, both_found, reviewer_only
+#   dual_review   pr claims written in the window with a review from both reviewer and security:
+#                 dual_reviewed_heads; of those, both_found, reviewer_only
 #                 and security_only by which role's confirmed findings (manager's pass) contradict the head,
 #                 neither_found when neither has one and both roles' latest such evidence passed, and
 #                 no_confirmed_with_fail when neither has one but a latest verdict failed; reviewer_confirmed
@@ -284,49 +288,67 @@ def xfield($k): if typed_is("experiment") and $k != "rule" then .typed.data[$k] 
 # two reviews on the pr heads both reviewed, over the week or, with --all, all history.
 | if $reviews | not then . else
     def inwin: $all_time or inweek;
-    def set: map({key: ., value: true}) | from_entries;
     def has_tag($t): (.body.tags // []) | index($t) != null;
     def sev_word: ascii_downcase | if . == "minor" or . == "trivial" or . == "nit" then "low"
       elif . == "critical" or . == "high" or . == "medium" or . == "low" then . else null end;
     def severity: ((if typed_is("finding") then .typed.data.severity // null else null end) | if . == null then null else sev_word end)
       // ((.body.statement // "" | ascii_downcase) as $s
-          | ([$s | match("severity[^a-z0-9]{0,3}(critical|high|medium|low|minor|trivial)") | .captures[0].string] | first)
+          | ([$s | match("severity[^a-z0-9]{0,3}(critical|high|medium|low|minor|trivial|nit)\\b") | .captures[0].string] | first)
             // ([$s[0:240] | match("\\b(critical|high|medium|low|minor|trivial|nit)\\b") | .captures[0].string] | first)
           | if . == null then null else sev_word end)
       // "unknown";
     def known_class: if . == "docs" or . == "process" or . == "cli" or . == "library" or . == "merge-gate" or . == "crypto"
       or . == "protocol" or . == "storage" or . == "research" then . else empty end;
+    # A typed class is kept as written (lowercased) only if it is a short, printable word list, as it is printed.
     def class_of: ((if typed_is("pr") then .typed.data.class // null else null end)
-        | if . == null or . == "" then null else ascii_downcase | sub("^merge-gate tooling$"; "merge-gate") end)
-      // ([(.body.statement // "") | match("\\bClass:? (merge-gate tooling|[a-z-]+)"; "g") | .captures[0].string
-          | sub("^merge-gate tooling$"; "merge-gate") | known_class] | first)
+        | if type == "string" and test("^[A-Za-z0-9._ -]{1,64}$") then ascii_downcase | sub("^merge-gate tooling$"; "merge-gate")
+          else null end)
+      // ([(.body.statement // "") | match("\\bclass:? (merge-gate tooling|[a-z-]+)"; "gi") | .captures[0].string
+          | ascii_downcase | sub("^merge-gate tooling$"; "merge-gate") | known_class] | first)
       // "unknown";
     def tally: {real: map(select(.verdict == "pass")) | length, rejected: map(select(.verdict == "fail")) | length,
         untriaged: map(select(.verdict == "untriaged")) | length}
       | .precision = (if .real + .rejected == 0 then null else (.real / (.real + .rejected) * 1000 | round) / 1000 end);
     def by($k; $first): . as $xs | ($first + ((map(.[$k]) - $first) | unique)) as $ks
       | reduce $ks[] as $v ({}; .[$v] = ($xs | map(select(.[$k] == $v)) | tally));
-    ($all | map(select(.kind == "retract") | .body.target) | set) as $gone_set
-    | ($evidence | map(select($gone_set[.id] | not)) | group_by(.body.target)
-        | map({key: .[0].body.target, value: .}) | from_entries) as $live_ev
-    | ($all | map(select(.kind == "relation" and .body.kind == "contradicts")) | group_by(.body.to)
-        | map({key: .[0].body.to, value: [.[].body.from] | unique}) | from_entries) as $contradicted_by
-    | def model_of($author; $pr): [($live_ev[$pr] // [])[] | select(.author_name == $author)
-          | {t: .timestamp_ms, m: ([(.body.method // "") | capture("review[^()@]*\\((?<m>[^()]+)\\)").m] | first)}
-          | select(.m != null and (.m | gsub("^\\s+|\\s+$"; "") | length) > 0)]
-        | max_by(.t) | if . == null then null else .m | gsub("^\\s+|\\s+$"; "") | ascii_downcase end;
-      [$claims[] | select(has_tag("finding") and inwin) | . as $f
-        | ([($contradicts[.id] // [])[] | $by_id[.] // empty | select(has_tag("pr"))] | first) as $pr
-        | {verdict: ($triage[.id] // "untriaged"),
+    # Only live records count: a retracted finding, pr claim, contradicts relation or evidence (triage
+    # included) is left out, as bracken log --json marks it (a retracted retract makes it live again). The
+    # weekly keys keep their own reading.
+    ($all | map(select(.retracted == false))) as $live
+    | ($live | map(select(.kind == "claim"))) as $live_claims
+    | ($live_claims | map({key: .id, value: .}) | from_entries) as $live_by_id
+    | ($live | map(select(.kind == "evidence"))) as $live_evidence
+    | ($live_evidence | group_by(.body.target) | map({key: .[0].body.target, value: .}) | from_entries) as $live_ev
+    | ($live_evidence | map(select(.author_name == "manager")) | group_by(.body.target)
+        | map({key: .[0].body.target, value: (max_by(.timestamp_ms).body.verdict)}) | from_entries) as $live_triage
+    | ($live | map(select(.kind == "relation" and .body.kind == "contradicts"))) as $live_contra
+    | ($live_contra | group_by(.body.from) | map({key: .[0].body.from, value: [.[].body.to]}) | from_entries) as $contra_from
+    | ($live_contra | group_by(.body.to) | map({key: .[0].body.to, value: [.[].body.from] | unique}) | from_entries)
+      as $contradicted_by
+    # A method is read in its first 200 characters only, so a long one costs nothing (finding 748a1bed6afa);
+    # a review is one whose method names the word review, and its model is a short printable word list in the
+    # parentheses after it, or unknown, so no control character reaches the text (finding 797eb7e73e59).
+    | def method_head: (.body.method // "")[0:200];
+      def is_review: method_head | test("\\breview\\b"; "i");
+      def model_of($author; $pr): [($live_ev[$pr] // [])[] | select(.author_name == $author)
+          | {t: .timestamp_ms,
+             m: ([method_head | capture("\\breview\\b[^()@]{0,80}\\( *(?<m>[A-Za-z0-9._-][A-Za-z0-9._ -]{0,63}?) *\\)"; "i").m]
+               | first)}
+          | select(.m != null)]
+        | max_by(.t) | if . == null then null else .m | ascii_downcase end;
+      [$live_claims[] | select(has_tag("finding") and inwin) | . as $f
+        | ([($contra_from[.id] // [])[] | $live_by_id[.] // empty | select(has_tag("pr"))] | first) as $pr
+        | {verdict: ($live_triage[.id] // "untriaged"),
            reviewer: (if .author_name == "reviewer" or .author_name == "security" then .author_name else "other" end),
            model: (if $pr == null then "unknown" else model_of($f.author_name; $pr.id) // "unknown" end),
            severity: severity,
            class: (if $pr == null then "unknown" else $pr | class_of end)}] as $rf
-    | [$claims[] | select(has_tag("pr") and inwin) | .id as $id
-        | [($live_ev[$id] // [])[] | select((.body.method // "") | test("review"; "i"))] as $rv
+    | [$live_claims[] | select(has_tag("pr") and inwin) | .id as $id
+        | [($live_ev[$id] // [])[] | select(is_review)] as $rv
         | ($rv | map(select(.author_name == "reviewer"))) as $r | ($rv | map(select(.author_name == "security"))) as $s
         | select(($r | length) > 0 and ($s | length) > 0)
-        | [($contradicted_by[$id] // [])[] | $by_id[.] // empty | select(has_tag("finding") and ($triage[.id] // "") == "pass")]
+        | [($contradicted_by[$id] // [])[] | $live_by_id[.] // empty
+            | select(has_tag("finding") and ($live_triage[.id] // "") == "pass")]
           as $confirmed
         | {r: ($confirmed | map(select(.author_name == "reviewer")) | length),
            s: ($confirmed | map(select(.author_name == "security")) | length),
