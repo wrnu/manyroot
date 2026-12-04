@@ -276,14 +276,16 @@ check("the decision page shows hostile text as text, with invisibles marked", as
   safe(page, "decision");
 });
 
-check("Default_Ignorable_Code_Point characters are marked, not hidden (finding f9e80dd8ad15)", async () => {
-  const smuggled = "Run the tests.\u206f\u{e0100}\u3164";
+check("Default_Ignorable_Code_Point and U+2028/U+2029 line/paragraph separators are marked, not hidden (finding f9e80dd8ad15)", async () => {
+  const smuggled = "Run the tests.\u206f\u{e0100}\u3164\u2028\u2029";
   const { page } = await load(`#decision/${D2}`, answers([[`/api/weave/decision/${D2}`, decisionAnswer({ note: smuggled })]]));
   const m = marks(page);
   assert.ok(m.includes("U+206F"), `marks: ${m}`);
   assert.ok(m.includes("U+E0100"), `marks: ${m}`);
   assert.ok(m.includes("U+3164"), `marks: ${m}`);
-  assert.ok(!page.textContent.includes("\u206f") && !page.textContent.includes("\u{e0100}") && !page.textContent.includes("\u3164"));
+  assert.ok(m.includes("U+2028"), `marks: ${m}`);
+  assert.ok(m.includes("U+2029"), `marks: ${m}`);
+  assert.ok(!page.textContent.includes("\u206f") && !page.textContent.includes("\u{e0100}") && !page.textContent.includes("\u3164") && !page.textContent.includes("\u2028") && !page.textContent.includes("\u2029"));
   safe(page, "decision");
 });
 

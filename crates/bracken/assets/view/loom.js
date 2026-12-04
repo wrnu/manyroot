@@ -135,7 +135,7 @@
   async function loadGround() {
     ground = await api("/api/ground");
     agentsCount = ground.agents.length;
-    B.text($("ground-name"), ground.name);
+    $("ground-name").replaceChildren(...B.shown(ground.name));
     if (!flag.loaded) loadFlag();
   }
 
@@ -204,9 +204,14 @@
     rejected: "rejected subjects",
   };
 
+  let ancestryDenseCount = 0;
+
   function note(extra) {
     const parts = [`${N.toLocaleString("en")} contributions`, `${agentsCount} agents`, extra || "live"];
     if (state.filter) parts.push(`showing ${FILTER_LABEL[state.filter] || state.filter}`);
+    if (ancestryDenseCount > 0) {
+      parts.push(`ancestry dense (${ancestryDenseCount.toLocaleString("en")} knots: settled claims as points, hyphae bundled, pending claims not lifted)`);
+    }
     if (Number.isFinite(state.surface)) parts.push("scrubbed back: retractions as they stood, status only now");
     B.text($("data-note"), parts.join(" · "));
   }
@@ -432,7 +437,8 @@
   }
 
   const MIN_COL = 64; // minimum horizontal spacing between agent roots before scrolling
-  const MAX_CANVAS_W = 4096; // cap CSS canvas width so huge agent counts stay safe on mobile GPUs
+  const MAX_CANVAS_DEV_W = 8192; // cap backing-store width in device pixels
+  const MAX_CANVAS_AREA = 16000000; // cap backing-store area (<=16M device px; iOS Safari limit is ~16.7M px)
   let viewW = 0;
 
   function layout() {
@@ -447,7 +453,9 @@
     // Only reserve the wide right margin when inline knot labels will actually be shown.
     const right = hasLabels ? Math.min(200, viewW * 0.16) : left;
     const minW = agentsCount > 1 ? left + right + (agentsCount - 1) * MIN_COL : viewW;
-    const maxW = Math.max(viewW, Math.floor((MAX_CANVAS_W * 2) / Math.max(1, dpr)));
+    const devH = Math.max(1, Math.round(H * dpr));
+    const maxDevW = Math.min(MAX_CANVAS_DEV_W, Math.floor(MAX_CANVAS_AREA / devH));
+    const maxW = Math.max(viewW, Math.floor(maxDevW / Math.max(1, dpr)));
     W = Math.min(maxW, Math.max(viewW, Math.round(minW)));
     win.style.setProperty("--loom-w", `${W}px`);
     canvas.width = Math.round(W * dpr);
@@ -466,15 +474,21 @@
     );
     const gap = 8;
     const colSpacing = agentsCount > 1 ? colX[1] - colX[0] : W;
+    // If very many agents hit the canvas cap and pack tighter than 28px, thin visible labels so they never overlap.
+    const labelStep = colSpacing < 28 ? Math.max(2, Math.ceil(48 / Math.max(1, colSpacing))) : 1;
     for (const [a, el] of agentEls.entries()) {
+      const compact = labelStep > 1 && a % labelStep !== 0;
+      const baseCls = a >= 12 ? "agent repeat" : "agent";
+      el.className = compact ? `${baseCls} compact` : baseCls;
       const room = (b) => {
         if (b < 0) return colX[a];
         if (b >= agentsCount) return W - colX[a];
         const between = Math.abs(colX[a] - colX[b]) - gap;
         return between - Math.min(natural[b] / 2, between / 2);
       };
-      const width = Math.min(natural[a], 2 * Math.min(room(a - 1), room(a + 1)));
-      const clamped = Math.max(16, Math.min(colSpacing - 2, Math.max(32, width)));
+      const slotW = labelStep > 1 ? colSpacing * labelStep - gap : colSpacing - 2;
+      const width = labelStep > 1 ? Math.min(natural[a], slotW) : Math.min(natural[a], 2 * Math.min(room(a - 1), room(a + 1)));
+      const clamped = Math.max(12, Math.min(slotW, Math.max(32, width)));
       el.style.left = `${colX[a]}px`;
       el.style.setProperty("--col", `${clamped}px`);
       B.attr(el, "title", B.agentName(ground, a));
@@ -491,7 +505,7 @@
     const heads = B.headings(ground.agents.map((_, i) => B.agentName(ground, i)));
     agentEls = ground.agents.map((a, i) => {
       const cls = i >= 12 ? "agent repeat" : "agent";
-      const el = B.h("div", { class: cls }, B.h("span", { class: "heading" }, heads[i]), B.h("span", { class: "count num" }, (counts[i] || 0).toLocaleString("en")));
+      const el = B.h("div", { class: cls }, B.h("span", { class: "heading" }, B.shown(heads[i])), B.h("span", { class: "count num" }, (counts[i] || 0).toLocaleString("en")));
       el.style.setProperty("--agent-ink", B.ink(i));
       band.append(el);
       return el;
@@ -583,6 +597,7 @@
       if (labelDense) drawFilteredDense(matched);
       else drawKnots(matched, Math.max(r, 3.6));
     }
+    let nextDenseAnc = 0;
     if (ancestry !== null) {
       ctx.fillStyle = B.token("--ground");
       ctx.globalAlpha = 0.72;
@@ -591,6 +606,7 @@
       // A late knot's ancestry can be thousands of knots: past DENSE_ANCESTRY, draw it dense too so hover stays fast.
       const anc = vis.filter(inAncestry);
       if (anc.length > DENSE_ANCESTRY) {
+        nextDenseAnc = anc.length;
         drawRoots(anc, true);
         drawHyphae(anc, true, false);
         drawBlooms(anc);
@@ -599,6 +615,10 @@
         drawHyphae(anc, false, true);
         drawKnots(anc, Math.max(r, 3.2));
       }
+    }
+    if (nextDenseAnc !== ancestryDenseCount) {
+      ancestryDenseCount = nextDenseAnc;
+      note();
     }
     drawSurface();
     drawLabels(labelVis, r, labelDense);
@@ -969,7 +989,7 @@
       const t = isIntent ? "intends to work on it" : textOf(i);
       if (t === undefined) continue;
       lastY.set(a, y);
-      const el = B.h("div", { class: ancestry !== null && !inAncestry(i) ? "knot-label dim" : "knot-label" }, B.firstLine(t, 70));
+      const el = B.h("div", { class: ancestry !== null && !inAncestry(i) ? "knot-label dim" : "knot-label" }, B.shownLine(t, 70));
       el.style.left = `${X(i) + r + 6}px`;
       el.style.top = `${y - 8}px`;
       const maxW = state.filter ? Math.min(260, W - X(i) - r - 14) : Math.min(260, colW * 1.45, W - X(i) - r - 14);
@@ -1105,6 +1125,7 @@
   }
 
   function zoomBy(factor, anchorY = (TOP + H) / 2) {
+    if (!Number.isFinite(factor) || factor <= 0 || !Number.isFinite(anchorY)) return;
     const [ra, rb] = range();
     if (rb <= ra) return;
     const [a, b] = view();
@@ -1133,7 +1154,7 @@
   let pinchDist = 0;
   let lastTap = { t: 0, x: 0, y: 0 };
   let touchDragY = null;
-  let suppressClick = false;
+  let suppressClickUntil = 0;
 
   win.addEventListener("pointerdown", (e) => {
     if (e.pointerType !== "touch") return;
@@ -1142,7 +1163,7 @@
       const pts = [...touches.values()];
       pinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       touchDragY = null;
-      suppressClick = true;
+      suppressClickUntil = performance.now() + 400;
       return;
     }
     if (touches.size === 1) {
@@ -1154,7 +1175,7 @@
         if (state.view === null) zoomBy(0.45, e.clientY - r.top);
         else resetZoom();
         lastTap = { t: 0, x: 0, y: 0 };
-        suppressClick = true;
+        suppressClickUntil = now + 400;
         return;
       }
       lastTap = { t: now, x: e.clientX, y: e.clientY };
@@ -1172,7 +1193,7 @@
           const midY = (pts[0].y + pts[1].y) / 2 - r.top;
           zoomBy(pinchDist / dist, midY);
           pinchDist = dist;
-          suppressClick = true;
+          suppressClickUntil = performance.now() + 400;
         }
         return;
       }
@@ -1185,7 +1206,7 @@
           const d = (dy / Math.max(1, H - TOP)) * (b - a);
           const na = Math.max(ra, Math.min(rb - (b - a), a + d));
           state.view = [na, na + (b - a)];
-          suppressClick = true;
+          suppressClickUntil = performance.now() + 400;
           requestDraw();
         }
         return;
@@ -1218,8 +1239,8 @@
     requestDraw();
   });
   win.addEventListener("click", () => {
-    if (suppressClick) {
-      suppressClick = false;
+    if (performance.now() < suppressClickUntil) {
+      suppressClickUntil = 0;
       return;
     }
     select(state.hover);
@@ -1255,9 +1276,9 @@
       el.hidden = true;
       return;
     }
-    const who = [`${B.KIND_WORD[kind[i]]} · `, B.bdi(B.agentName(ground, author[i])), ` · ${state.axis === "time" ? B.clock(time[i]) : "step " + depth[i]}`];
+    const who = [`${B.KIND_WORD[kind[i]]} · `, B.bdi(B.shown(B.agentName(ground, author[i]))), ` · ${state.axis === "time" ? B.clock(time[i]) : "step " + depth[i]}`];
     const t = textOf(i);
-    el.replaceChildren(B.h("div", { class: "who sc" }, who), B.h("div", { class: "what" }, t === undefined ? "…" : B.firstLine(t, 140)));
+    el.replaceChildren(B.h("div", { class: "who sc" }, who), B.h("div", { class: "what" }, t === undefined ? "…" : B.shownLine(t, 140)));
     el.hidden = false;
     const kx = X(i), ky = Y(i);
     const sx = typeof win.scrollLeft === "number" ? win.scrollLeft : 0;
@@ -1310,7 +1331,7 @@
       case "relation":
         return [`${b.from.slice(0, 12)} ${b.kind.replace(/_/g, " ")} ${b.to.slice(0, 12)}`, b.note];
       case "evidence":
-        return [[`${b.verdict} via `, B.bdi(b.method)], b.details];
+        return [[`${b.verdict} via `, B.bdi(B.shown(b.method))], b.details];
       case "retract":
         return [`retracts ${b.target.slice(0, 12)}`, b.reason];
       default:
@@ -1392,25 +1413,26 @@
       { type: "button", class: "side-close", "aria-label": "Close label", title: "Close", on: { click: () => select(-1) } },
       "×"
     );
+    const showLine = (l) => (typeof l === "string" ? B.shown(l) : l);
     const card = B.h(
       "article",
       { class: "label-card" },
       B.h("div", { class: "kind sc" }, B.knotIcon(kind[i], lookOf(i)), `${B.KIND_WORD[kind[i]]} · ${subject ? st : cut ? "retracted" : verdictOf(i) || "woven"}`, closeBtn),
-      B.h("p", { class: "statement" }, lines[0]),
-      lines.slice(1).map((l) => B.h("p", { class: "detail" }, l)),
+      B.h("p", { class: "statement" }, showLine(lines[0])),
+      lines.slice(1).map((l) => B.h("p", { class: "detail" }, showLine(l))),
       B.h(
         "dl",
         {},
-        B.h("dt", {}, "author"), B.h("dd", {}, name),
+        B.h("dt", {}, "author"), B.h("dd", {}, B.shown(name)),
         B.h("dt", {}, "written"), B.h("dd", { class: "num" }, `${B.day(time[i])} ${B.clock(time[i])} UTC (their clock)`),
         B.h("dt", {}, "causal step"), B.h("dd", { class: "num" }, String(depth[i])),
         B.h("dt", {}, "id"), B.h("dd", { class: "id" }, id),
-        c && c.kind === "artifact" && c.body.media_type ? [B.h("dt", {}, "type"), B.h("dd", {}, c.body.media_type)] : null,
+        c && c.kind === "artifact" && c.body.media_type ? [B.h("dt", {}, "type"), B.h("dd", {}, B.shown(c.body.media_type))] : null,
         c && c.kind === "artifact" && typeof c.body.size === "number" ? [B.h("dt", {}, "size"), B.h("dd", { class: "num" }, formatSize(c.body.size))] : null,
         a ? [B.h("dt", {}, evidence), B.h("dd", {}, `${a.passes.length} passing, ${a.fails.length} failing`)]
           : s ? [B.h("dt", {}, evidence), B.h("dd", {}, `${s.passes} passing, ${s.fails} failing`)] : null,
         a && a.superseded_by && a.superseded_by.length ? [B.h("dt", {}, "replaced by"), B.h("dd", { class: "id" }, a.superseded_by.map((x) => x.slice(0, 12)).join(", "))] : null,
-        tags[i].length ? [B.h("dt", {}, "tags"), B.h("dd", {}, tags[i].map((t, k) => [k ? ", " : "", B.bdi(t)]))] : null,
+        tags[i].length ? [B.h("dt", {}, "tags"), B.h("dd", {}, tags[i].map((t, k) => [k ? ", " : "", B.bdi(B.shown(t))]))] : null,
         c && c.intents && c.intents.length ? [B.h("dt", {}, "intents"), B.h("dd", {}, `${c.intents.length} live`)] : null
       ),
       artifactPreview(c)
@@ -1446,8 +1468,8 @@
                 B.h(
                   "span",
                   { class: "lineage-text" },
-                  B.h("span", { class: "sc" }, B.bdi(B.agentName(ground, author[j])), " "),
-                  B.h("span", { class: "statement" }, B.firstLine(textOf(j) ?? "…", 90))
+                  B.h("span", { class: "sc" }, B.bdi(B.shown(B.agentName(ground, author[j]))), " "),
+                  B.h("span", { class: "statement" }, B.shownLine(textOf(j) ?? "…", 90))
                 )
               )
             )
