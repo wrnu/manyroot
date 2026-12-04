@@ -28,6 +28,7 @@ pub mod candidates;
 pub mod claude;
 pub mod crdt_mode;
 pub mod driver;
+pub mod git_ground;
 pub mod git_mode;
 pub mod git_project;
 pub mod grade_run;

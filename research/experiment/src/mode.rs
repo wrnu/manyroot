@@ -154,6 +154,9 @@ pub enum SyncKind {
     Session,
     /// Push, receive, send, fetch ([`Store::push`] and the rest).
     Transfers,
+    /// The four transfers, then, only if they all succeeded, one session: git and a Ground side by side
+    /// ([`crate::git_ground`], decision `928a49b6f598`).
+    TransfersAndSession,
 }
 
 /// What the hub may take in one agent's sync, and whose it is.
@@ -195,6 +198,7 @@ pub fn mode_named(name: &str) -> Option<&'static dyn Mode> {
         "crdt" => Some(&crate::crdt_mode::CrdtMode),
         "git" => Some(&crate::git_mode::GitMode),
         crate::git_project::NAME => Some(&crate::git_project::GitProjectMode),
+        crate::git_ground::NAME => Some(&crate::git_ground::GitGroundMode),
         "weave" => Some(&crate::weave_mode::WeaveMode),
         _ => None,
     }

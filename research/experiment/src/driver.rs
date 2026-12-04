@@ -508,7 +508,7 @@ struct ProjectRun {
 /// run of a task. Weave mode and git project mode need both: a project, and the Python pin every run of agent
 /// code uses (answer `5e40cacdbfb4`); no other mode takes a project.
 fn project_run(cfg: &RunConfig, mode: &dyn Mode) -> Result<Option<ProjectRun>, String> {
-    let of_projects = matches!(mode.name(), "weave" | crate::git_project::NAME);
+    let of_projects = mode.name() == "weave" || crate::git_project::on_git(mode.name());
     let Some(plan) = &cfg.plan.project else {
         return if of_projects { Err(format!("{} mode needs a project (--project)", mode.name())) } else { Ok(None) };
     };
@@ -561,7 +561,7 @@ pub fn run(cfg: &RunConfig, backend: &dyn Backend) -> Result<Outcome, String> {
     let sockets = root.join("sockets");
     // Only Git and Weave mode's workers may run git: its binary and the helpers in its exec path.
     let git = match mode.name() {
-        "git" | "weave" | crate::git_project::NAME if cfg.sandbox => Some(Git::of(&cfg.git)?),
+        "git" | "weave" | crate::git_project::NAME | crate::git_ground::NAME if cfg.sandbox => Some(Git::of(&cfg.git)?),
         _ => None,
     };
     let profile = |dir: &Path, sockets: &[PathBuf], hub: bool| -> Result<Option<Sandbox>, String> {
@@ -1019,7 +1019,7 @@ impl Run<'_> {
                 let note = args["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
                 Some((*owner, ConflictNotice { work: id.clone(), commit: None, paths, note, published: 0 }))
             }),
-            (crate::git_project::NAME, "merge", Ok(v)) if i == integrator && v["merged"] == false => {
+            (mode, "merge", Ok(v)) if crate::git_project::on_git(mode) && i == integrator && v["merged"] == false => {
                 let work = args["ref"].as_str().unwrap_or_default();
                 let owner = work.strip_prefix("origin/").and_then(|r| {
                     self.names.iter().position(|n| r.strip_prefix(n.as_str()).is_some_and(|b| b.starts_with('/')))
@@ -1140,7 +1140,7 @@ impl Run<'_> {
                 let others = args["proposals"].as_array().is_some_and(|p| !p.is_empty());
                 Ok(MainStep::Integrates { others })
             }
-            (crate::git_project::NAME, "merge" | "commit") => {
+            (mode, "merge" | "commit") if crate::git_project::on_git(mode) => {
                 if tool == "merge" && args["abort"] == true {
                     return Ok(MainStep::None);
                 }
@@ -1345,6 +1345,7 @@ impl Run<'_> {
         let summary = match self.mode.sync_kind() {
             SyncKind::Session => sync_session(&mut hub, &mut self.copy(i), &self.sockets, &session),
             SyncKind::Transfers => sync_transfers(&mut hub, &mut self.copy(i), &session),
+            SyncKind::TransfersAndSession => sync_both(&mut hub, &mut self.copy(i), &self.sockets, &session),
         };
         if let Ok(summary) = &summary {
             let mut data = summary.clone();
@@ -1832,6 +1833,18 @@ pub fn sync_transfers(hub: &mut Worker, copy: &mut Worker, session: &Session) ->
     if let Some(main) = down.result["main"].as_str() {
         summary["main"] = json!(main);
     }
+    Ok(summary)
+}
+
+/// One sync of git and a Ground side by side ([`SyncKind::TransfersAndSession`], decision `928a49b6f598`): the
+/// four transfers ([`sync_transfers`]), then, only if they all succeeded, one Ground session ([`sync_session`]).
+/// Its summary is the transfers', with the session's under `ground`. Each half is kept or refused whole by its
+/// receivers; a Ground half that fails after the git half was kept fails the sync, and the next sync moves
+/// whatever it didn't.
+pub fn sync_both(hub: &mut Worker, copy: &mut Worker, sockets: &Path, session: &Session) -> Result<Value, String> {
+    let mut summary = sync_transfers(hub, copy, session)?;
+    let ground = sync_session(hub, copy, sockets, session).map_err(|e| format!("the Ground's sync: {e}"))?;
+    summary["ground"] = ground;
     Ok(summary)
 }
 
