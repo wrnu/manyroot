@@ -321,6 +321,11 @@ fn words_fault(v: &str) -> Option<String> {
     }
 }
 
+/// The scopes a `scope:` value names, or `None` if it isn't a scope list ([`Kind::Words`]).
+pub fn scopes(v: &str) -> Option<Vec<&str>> {
+    words_fault(v).is_none().then(|| v.split('+').collect())
+}
+
 /// Why a footprint isn't one ([`Kind::Footprint`]), or `None`.
 fn footprint_fault(v: &str) -> Option<String> {
     if v.is_empty() || v.len() > MAX_VALUE {
@@ -343,6 +348,11 @@ fn footprint_fault(v: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether `v` is a calendar date, `YYYY-MM-DD`, a day that exists.
+pub fn is_date(v: &str) -> bool {
+    date(v)
 }
 
 /// `YYYY-MM-DD`, a day that exists.
