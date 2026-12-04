@@ -386,6 +386,80 @@ fn test_table_remote_takes_no_packages_and_runs_the_table() {
     }
 }
 
+/// `test-table --remote` on a docs-only head (misfire `5f8dc3417710`): as `--split` does, it runs the local
+/// docs-only table, fmt and the Ground guards, and starts no box, where the table would build no bracken for
+/// the guards. A head that also changes code, or docs/protocol.md, still goes to one box.
+#[test]
+fn test_table_remote_runs_a_docs_only_head_here_with_no_box() {
+    let git = |dir: &Path, args: &[&str]| assert!(run(dir, "git", args).status.success(), "git {args:?}");
+    for scripts in SCRIPTS {
+        let file = |name: &str| repo_root().join(scripts).join(name);
+        let (table, scope) = (file("test-table"), file("tree-scope"));
+        let files = [("scripts/test-table", table.as_path()), ("scripts/tree-scope", scope.as_path())];
+        let (tmp, dir) = repo(&files, ".bracken/\n", |dir| {
+            write_executable(&dir.join("scripts/ground-guards"), "#!/bin/sh\necho \"ground-guards $*\" >>\"$LOG\"\n");
+            put(dir, "code.txt", "code\n");
+            put(dir, "docs/guide.md", "a guide\n");
+            put(dir, "docs/protocol.md", "the protocol\n");
+        });
+        git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let stubs = tmp.path().join("stubs");
+        std::fs::create_dir_all(&stubs).unwrap();
+        write_executable(&stubs.join("cargo"), "#!/bin/sh\necho \"cargo $*\" >>\"$LOG\"\n");
+        // run: records that a box was asked for, and passes.
+        write_executable(
+            &stubs.join("boat"),
+            "#!/bin/bash\n\
+             case \"$1\" in\n\
+             run) echo run >>\"$T/boxes\"\n\
+               echo 'bx_stub01 ready in 1.0s'; echo 'exit 0 · 1m 00s · default · $0.0010 · bx_stub01 deleted' ;;\n\
+             list) echo '{\"sandboxes\":[]}' ;;\n\
+             esac\n",
+        );
+        let path = format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap());
+        let log = tmp.path().join("log");
+        let boxes = tmp.path().join("boxes");
+        let remote = || {
+            let _ = std::fs::remove_file(&log);
+            let _ = std::fs::remove_file(&boxes);
+            let mut c = command(&dir, "scripts/test-table", &["--remote"]);
+            c.env("PATH", &path).env("T", tmp.path()).env("LOG", &log);
+            c.output().unwrap()
+        };
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+
+        // A docs-only head: fmt and the guards here, no box.
+        git(&dir, &["switch", "-qc", "docs"]);
+        put(&dir, "docs/guide.md", "more\n");
+        commit_all(&dir, "docs only");
+        let out = remote();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{scripts}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(read(&boxes).is_empty(), "{scripts}: a box for a docs-only head");
+        assert_eq!(read(&log), "cargo fmt --check\nground-guards origin/main HEAD\n", "{scripts}: {stdout}");
+        assert!(
+            stdout.lines().any(|l| l == "test-table: docs-only: skipped clippy and cargo test"),
+            "{scripts}: {stdout}"
+        );
+        let sha = String::from_utf8_lossy(&run(&dir, "git", &["rev-parse", "HEAD"]).stdout).trim().to_string();
+        assert!(stdout.contains(&format!("test-table: all passed at {sha}, docs-only\n")), "{scripts}: {stdout}");
+
+        // A head that changes code too, or the protocol, goes to one box, and nothing runs here.
+        for (case, name) in [("code", "code.txt"), ("the protocol", "docs/protocol.md")] {
+            git(&dir, &["switch", "-qC", "pr", "refs/remotes/origin/main"]);
+            put(&dir, "docs/guide.md", "more\n");
+            put(&dir, name, "changed\n");
+            commit_all(&dir, case);
+            let out = remote();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{scripts}: {case}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(read(&boxes), "run\n", "{scripts}: {case}: {stdout}");
+            assert!(read(&log).is_empty(), "{scripts}: {case}: ran here: {}", read(&log));
+            assert!(stdout.contains(", in a box\n"), "{scripts}: {case}: {stdout}");
+        }
+    }
+}
+
 /// The box's nextest (decision `4bf44934cb67` (4), answer `92eacabfd720`): the script test-table sends a box
 /// downloads the pinned release and checks it against the sha256 in test-table before unpacking it, and a
 /// tarball that doesn't match stops the box before it unpacks anything or checks out the tree. The script
