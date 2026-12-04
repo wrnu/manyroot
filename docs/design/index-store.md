@@ -595,9 +595,11 @@ write never touch the index files. They read through the full path (section 5,
 Opens that can't write).
 
 **`bracken serve`** adds contributions through `Store::import`, outside
-`Refreshing`. Those objects are found by freshness on the next open, by serve or
-by anyone else. PR 3, which reads through the index, adds the write-path commit
-after serve's imports, under the same order as above.
+`Refreshing`. After an import that added something, and after its first-seen
+log is written, serve makes the write path's commit (PR 3a): no stamps, the
+shards' rows deleted, and every object the import wrote, synced by the store
+before its rename, not synced again. It is best effort: if it fails, the next
+open finds those objects by freshness, as before.
 
 ## 7. Trust and the oracle
 
@@ -700,7 +702,7 @@ Each property maps to a test, in PR 2 unless marked PR 3:
 | Read-only | `bracken view` and a replica with a read-only `cache/` leave every file under `cache/` unchanged, index files included, and answer as the full path does |
 | Foreign file | a linked index file is never written through; a copied or checked-out index (another inode) is rebuilt |
 | Found objects are checked | a forged or orphan object arriving by freshness refuses the open as `Store::open_trusting_with` does (PR 3) |
-| serve | objects serve imports are found by the next open (PR 2); serve's write-path commit (PR 3) |
+| serve | objects serve imports are found by the next open (PR 2); serve's own commit indexes them before any other command opens the replica (PR 3a) |
 
 ## 9. Exit metric
 
