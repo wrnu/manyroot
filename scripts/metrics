@@ -297,14 +297,15 @@ def xfield($k): if typed_is("experiment") and $k != "rule" then .typed.data[$k] 
             // ([$s[0:240] | match("\\b(critical|high|medium|low|minor|trivial|nit)\\b") | .captures[0].string] | first)
           | if . == null then null else sev_word end)
       // "unknown";
-    def known_class: if . == "docs" or . == "process" or . == "cli" or . == "library" or . == "merge-gate" or . == "crypto"
-      or . == "protocol" or . == "storage" or . == "research" then . else empty end;
     # A typed class is kept as written (lowercased) only if it is a short, printable word list, as it is printed.
     def class_of: ((if typed_is("pr") then .typed.data.class // null else null end)
-        | if type == "string" and test("^[A-Za-z0-9._ -]{1,64}$") then ascii_downcase | sub("^merge-gate tooling$"; "merge-gate")
+        | if type == "string" and test("\\A[A-Za-z0-9._ -]{1,64}\\z") then ascii_downcase | sub("^merge-gate tooling$"; "merge-gate")
           else null end)
-      // ([(.body.statement // "") | match("\\bclass:? (merge-gate tooling|[a-z-]+)"; "gi") | .captures[0].string
-          | ascii_downcase | sub("^merge-gate tooling$"; "merge-gate") | known_class] | first)
+      # One match, of a known class only, never "g": jq rescans from the start for each global match, which is
+      # quadratic on a long statement (findings e59772be2e46, 96f7365f6008).
+      // ([(.body.statement // "")
+          | match("\\bclass:? (merge-gate tooling|docs|process|cli|library|merge-gate|crypto|protocol|storage|research)(?![a-z-])"; "i")
+          | .captures[0].string | ascii_downcase | sub("^merge-gate tooling$"; "merge-gate")] | first)
       // "unknown";
     def tally: {real: map(select(.verdict == "pass")) | length, rejected: map(select(.verdict == "fail")) | length,
         untriaged: map(select(.verdict == "untriaged")) | length}
