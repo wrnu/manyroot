@@ -272,3 +272,143 @@ fn a_read_reports_what_does_not_conform_and_never_refuses_it() {
     ok(dir, &["log"]);
     ok(dir, &["verify"]);
 }
+
+/// brief-and-intents.md 2.2 (PR 2): a digest is written with its scope, of and count keys and its depends_on
+/// relations in one call, and a write missing any of them, or with a bad scope, writes nothing.
+#[test]
+fn a_digest_is_written_with_its_sources_and_refused_without_them() {
+    let tmp = ground();
+    let dir = tmp.path();
+    let d1 = ok(
+        dir,
+        &[
+            "claim",
+            "Use X",
+            "--type",
+            "decision",
+            "--attr",
+            "source=manager",
+            "--attr",
+            "date=2026-12-03",
+            "--as",
+            "alice",
+        ],
+    );
+    let d1 = d1.lines().next().unwrap().to_owned();
+    let d2 = ok(dir, &["claim", "Use Y", "--tag", "decision", "--as", "alice"]);
+    let base = ["claim", "X and Y", "--type", "digest", "--attr", "of=decision", "--as", "alice"];
+    fn with<'a>(base: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+        base.iter().chain(extra).copied().collect()
+    }
+    let before = count(dir);
+    let cases: &[(&[&str], &str)] = &[
+        (&["--attr", "scope=weave", "--attr", "count=2"], "--depends-on <id>"),
+        (&["--attr", "scope=weave", "--depends-on", &d1, "--depends-on", &d2], "needs the key count"),
+        (&["--attr", "count=2", "--depends-on", &d1], "needs the key scope"),
+        (&["--attr", "scope=weave", "--attr", "count=0", "--depends-on", &d1], "count is a positive whole number"),
+        (&["--attr", "scope=weave+weave", "--attr", "count=2", "--depends-on", &d1], "the scope weave is given twice"),
+        (&["--attr", "scope=all+weave", "--attr", "count=2", "--depends-on", &d1], "all is reserved"),
+        (&["--attr", "scope=eval+archive", "--attr", "count=2", "--depends-on", &d1], "archive is reserved"),
+    ];
+    for (extra, why) in cases {
+        let err = refused(dir, &with(&base, extra));
+        assert!(err.contains(why), "{extra:?}: wanted {why:?} in {err}");
+    }
+    assert_eq!(count(dir), before, "a refused digest wrote something");
+
+    let written = ok(
+        dir,
+        &with(
+            &base,
+            &["--attr", "scope=weave+merge-gate", "--attr", "count=2", "--depends-on", &d1, "--depends-on", &d2],
+        ),
+    );
+    let ids: Vec<&str> = written.lines().collect();
+    assert_eq!(ids.len(), 3, "the digest and its two depends_on relations: {written}");
+    let digest = json(dir, &["show", ids[0], "--json"]);
+    assert_eq!(digest["typed"]["type"], "digest");
+    assert_eq!(digest["typed"]["data"]["scope"], "weave+merge-gate");
+    assert_eq!(digest["typed"]["problems"], serde_json::json!([]));
+    for (relation, to) in ids[1..].iter().zip([&d1, &d2]) {
+        let r = json(dir, &["show", relation, "--json"]);
+        assert_eq!((r["body"]["kind"].as_str(), r["body"]["to"].as_str()), (Some("depends_on"), Some(to.as_str())));
+    }
+    let found = json(dir, &["log", "--tag", "digest", "--json"]);
+    assert_eq!(found.as_array().unwrap().len(), 1, "readers of the plain tag find it");
+}
+
+/// Several scopes on every scoped type, and footprints on tasks (brief-and-intents.md 2.2, 3.3).
+#[test]
+fn scopes_and_footprints_are_checked_on_write() {
+    let tmp = ground();
+    let dir = tmp.path();
+    let decision: &[&str] = &["--type", "decision", "--attr", "source=owner", "--attr", "date=2026-12-03"];
+    let types: &[&[&str]] =
+        &[decision, &["--type", "gotcha"], &["--type", "preference"], &["--type", "reference"], &["--type", "task"]];
+    for ty in types {
+        let args = |scope: &'static str| -> Vec<&str> {
+            let mut a = vec!["claim", "x"];
+            a.extend_from_slice(ty);
+            a.extend(["--attr", scope, "--as", "alice"]);
+            a
+        };
+        let id = ok(dir, &args("scope=weave+merge-gate"));
+        let c = json(dir, &["show", &id, "--json"]);
+        assert_eq!(c["typed"]["data"]["scope"], "weave+merge-gate", "{ty:?}");
+        assert_eq!(c["typed"]["problems"], serde_json::json!([]), "{ty:?}");
+        for (bad, why) in [("scope=weave+weave", "given twice"), ("scope=archive+weave", "archive is reserved")] {
+            let err = refused(dir, &args(bad));
+            assert!(err.contains(why), "{ty:?} {bad}: {err}");
+        }
+    }
+
+    let before = count(dir);
+    let sixteen = (0..16).map(|n| format!("d{n}")).collect::<Vec<_>>().join("+");
+    let seventeen = format!("{sixteen}+d16");
+    let cases: &[(&str, &str)] = &[
+        ("touches=/etc", "starts with '/'"),
+        ("touches=crates//x", "is empty, '.' or '..'"),
+        ("touches=crates/../scripts", "is empty, '.' or '..'"),
+        ("touches=./docs", "is empty, '.' or '..'"),
+        ("touches=docs/", "is empty, '.' or '..'"),
+        ("touches=*+docs", "stands alone"),
+        ("touches=crates/*", "holds '*'"),
+        (&format!("touches={seventeen}"), "17 entries"),
+        (&format!("touches={}", "a".repeat(257)), "a value is 1 to 256 bytes"),
+    ];
+    for (attr, why) in cases {
+        let err = refused(dir, &["claim", "x", "--type", "task", "--attr", attr, "--as", "alice"]);
+        assert!(err.contains(why), "{attr}: wanted {why:?} in {err}");
+    }
+    assert_eq!(count(dir), before, "a refused task wrote something");
+    for good in ["*", "crates/bracken/src/brief.rs+docs/cli.md", sixteen.as_str(), &"a".repeat(256)] {
+        let id = ok(dir, &["claim", "x", "--type", "task", "--attr", &format!("touches={good}"), "--as", "alice"]);
+        assert_eq!(json(dir, &["show", &id, "--json"])["typed"]["data"]["touches"], good);
+    }
+}
+
+/// A scope or footprint written some other way is reported on read, never refused.
+#[test]
+fn a_read_reports_bad_scopes_and_footprints() {
+    let tmp = ground();
+    let dir = tmp.path();
+    ok(dir, &["claim", "Something", "--as", "alice"]);
+    let mut store = Store::open(&dir.join(".bracken")).expect("store");
+    let alice = store.identity("alice").expect("alice");
+    let tags = ["type:task", "task", "scope:weave+weave", "touches:docs+../up"].map(str::to_owned).to_vec();
+    let task = store.contribute(&alice, Body::Claim { statement: "x".into(), tags }).expect("valid").to_hex();
+    let tags = ["type:digest", "digest", "scope:all+archive", "of:decision"].map(str::to_owned).to_vec();
+    let digest = store.contribute(&alice, Body::Claim { statement: "y".into(), tags }).expect("valid").to_hex();
+    drop(store);
+    let problems = |id: &str| {
+        let c = json(dir, &["show", id, "--json"]);
+        c["typed"]["problems"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    let p = problems(&task).join("\n");
+    assert!(p.contains("scope:weave+weave: the scope weave is given twice"), "{p}");
+    assert!(p.contains("touches:docs+../up: \"../up\": the segment \"..\""), "{p}");
+    let p = problems(&digest).join("\n");
+    assert!(p.contains("is reserved") && p.contains("needs the key count"), "{p}");
+    ok(dir, &["log"]);
+    ok(dir, &["verify"]);
+}

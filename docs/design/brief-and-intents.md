@@ -273,8 +273,9 @@ Defaults: `--of decision --of gotcha --of preference --of reference`;
         current replacements of the changed sources at `full` (from
         `Assessment::changes`: each supersession's live replacement, or
         `retracted <id>`), then its unchanged sources at `summary`.
-      - *unvalidated*: accepted, but not covered by its passes, so an
-        `UNVALIDATED` line (section 2.2) and its sources uncovered.
+      - *unvalidated*: `accepted` or `needs_recheck`, but not covered by
+        its passes, so an `UNVALIDATED` line (section 2.2) and its sources
+        uncovered.
       - anything else (pending, rejected): ignored, so its sources are
         uncovered.
    2. **Uncovered items:** current items of type `T`, with an author

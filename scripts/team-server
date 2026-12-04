@@ -260,7 +260,7 @@ forbidden_tags = ["approval", "decision", "task", "owner-review", "weave-gate"]
 # crates/bracken/src/typed.rs fails while a shape is missing here, so a new shape is forbidden by default.
 [scope.runner]
 kinds = ["claim", "evidence"]
-forbidden_tags = ["pr", "finding", "triage", "task", "decision", "experiment", "note", "question", "answer", "report", "gotcha", "preference", "reference", "process", "misfire", "plan", "approval", "owner-review", "owner-ask", "weave-gate", "batch", "deferred"]
+forbidden_tags = ["pr", "finding", "triage", "task", "decision", "experiment", "note", "question", "answer", "report", "gotcha", "preference", "reference", "process", "misfire", "plan", "digest", "approval", "owner-review", "owner-ask", "weave-gate", "batch", "deferred"]
 TOML
 }
 
