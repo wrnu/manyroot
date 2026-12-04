@@ -551,6 +551,49 @@ fn concurrent_refreshes_agree_and_add_each_object_once() {
     }
 }
 
+/// Processes opening a new index file at once all get a working connection: the file is made in WAL mode
+/// and linked into place, instead of each switching it to WAL, which SQLite refuses without waiting.
+#[test]
+fn opening_a_new_index_file_at_once_never_fails() {
+    for round in 0..30 {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cache = std::fs::canonicalize(tmp.path()).expect("canonical");
+        let file = cache.join(file_name(1));
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (file, start) = (file.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut conn = open_db(&file, BUSY)?;
+                    // As every index write is: BEGIN IMMEDIATE, which waits for the lock.
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute_batch("CREATE TABLE IF NOT EXISTS t(x); INSERT INTO t VALUES (1);")?;
+                    tx.commit()?;
+                    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                    anyhow::Ok(mode)
+                })
+            })
+            .collect();
+        for h in handles {
+            let mode = h.join().expect("joined").unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+            assert_eq!(mode, "wal");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&cache)
+            .expect("listed")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "no private files left: {leftovers:?}");
+        assert_eq!(rows_at(&file, "SELECT count(*) FROM t"), 8);
+    }
+}
+
+fn rows_at(file: &Path, sql: &str) -> i64 {
+    open_db(file, BUSY).expect("opens").query_row(sql, [], |r| r.get(0)).expect("a count")
+}
+
 #[test]
 fn a_rebuild_under_an_open_reader_leaves_both_answering_right() {
     let tmp = tempfile::tempdir().expect("tmp");
@@ -1020,8 +1063,6 @@ fn the_last_generation_damaged_doesnt_overflow() {
     assert!(got.is_err(), "no generation after the last, so the index isn't used: {got:?}");
 }
 
-/// Security review note 4: syncing never waits on a FIFO put where an object or a shard was.
-#[cfg(unix)]
 #[test]
 fn the_wal_stays_bounded_across_commands() {
     // No checkpoint on close: without the truncation, each process's first connection rebuilt the WAL's
@@ -1058,7 +1099,15 @@ fn the_wal_stays_bounded_across_commands() {
 
 #[test]
 fn durable_syncs_files_and_directories() {
+    // Real syncs on this thread until the end of the test, even if an assertion fails first.
+    struct Real;
+    impl Drop for Real {
+        fn drop(&mut self) {
+            REAL_SYNC.with(|r| r.set(false));
+        }
+    }
     REAL_SYNC.with(|r| r.set(true));
+    let _real = Real;
     let tmp = tempfile::tempdir().expect("tmp");
     let dir = ground(tmp.path());
     grow(&dir, 54, 20);
@@ -1067,9 +1116,10 @@ fn durable_syncs_files_and_directories() {
     let file = Store::open(&dir).expect("valid").graph().iter().map(|c| object_path(&dir, &c.id())).next();
     let paths = [file.expect("an object"), dir.join("objects")];
     assert_eq!(durable(&paths).expect("synced"), 2);
-    REAL_SYNC.with(|r| r.set(false));
 }
 
+/// Security review note 4: syncing never waits on a FIFO put where an object or a shard was.
+#[cfg(unix)]
 #[test]
 fn a_fifo_in_the_sync_list_is_refused_without_waiting() {
     let tmp = tempfile::tempdir().expect("tmp");
@@ -1165,8 +1215,8 @@ fn a_row_deleted_under_a_clean_stamp_fails_the_full_check() {
     }
 }
 
-/// Section 8, Read-only: with an index already there, the view and a replica whose cache/ can't be
-/// written leave it as it was, and make no `-wal` or `-shm`.
+/// Section 8, Read-only: with an index already there, its `-wal` and `-shm` included, the view and a
+/// replica whose cache/ can't be written leave every file in cache/ byte for byte as it was.
 #[cfg(unix)]
 #[test]
 fn an_existing_index_is_left_unchanged_by_the_view_and_a_read_only_cache() {

@@ -154,6 +154,12 @@ with its `-wal` and `-shm` files.
 
 - The generation starts at 1. A binary uses the highest generation of its own
   schema version (section 6, Rebuilds).
+- A new file is made already in WAL mode, under a private name beginning with
+  `.` beside it, and hard-linked into place; if another process linked first,
+  its file is used. Processes that each created the file and switched it to
+  WAL failed: SQLite returns SQLITE_BUSY for a journal-mode change without
+  waiting, and a connection still in rollback-journal mode saw I/O errors. A
+  command then only fell back to the full path, but a test failed (PR 3a).
 - The index creates `cache/` and its `.gitignore` of `*` if they're missing, as the
   snapshot does today, so retiring the snapshot leaves them in place.
 
@@ -177,6 +183,7 @@ CREATE TABLE ref    (target INTEGER, rkind INTEGER, src INTEGER, ck BLOB NOT NUL
                      PRIMARY KEY (target, rkind, src)) WITHOUT ROWID;
 CREATE TABLE fwd    (src_end INTEGER, rkind INTEGER, rel INTEGER, to_end INTEGER, ck BLOB NOT NULL,
                      PRIMARY KEY (src_end, rkind, rel)) WITHOUT ROWID;     -- relations by `from`
+CREATE INDEX fwd_to ON fwd(to_end, rkind);                                 -- and by `to` (version 2)
 CREATE TABLE hidden (seq INTEGER PRIMARY KEY, ck BLOB NOT NULL);           -- what --current hides
 CREATE TABLE shard  (n INTEGER PRIMARY KEY,          -- 0..255; no row means dirty
                      present INTEGER NOT NULL,       -- 0: reconciled as absent
@@ -231,9 +238,10 @@ process adds each row once.
 - `ref` for a relation (both ends), evidence or a retraction, and `fwd` for a
   relation. A referrer's author comes from joining `obj` on `src`, and a
   relation's other end from `fwd`, which is what `CurrentView`'s `others` needs.
-  `fwd` is keyed by `src_end`, but `others` asks by `to_end` as well, so PR 3,
-  which answers it from the index, adds an index on `fwd(to_end)` (a schema
-  version bump);
+  `fwd` is keyed by `src_end`, but `others` asks by `to_end` as well, so PR 3a
+  adds the index `fwd_to` on `fwd(to_end, rkind)`, as schema version 2. A
+  version 1 file is left where it is: an older binary still uses it, and it
+  can be deleted once none does;
 - `pos`, as above.
 
 Contributions found together by freshness are inserted in causal order across
@@ -435,8 +443,8 @@ store, once per object for every `Store` write: it tripled the test table's
 time in the box with fsync contention, for no gain, since nothing but the index
 needs the entry to be durable.
 
-**What it costs, and PR 3's first change** (question `a9016692b85e`, decision
-`3cacdd00ad77`). Keeping the index on every command costs, in release builds on
+**What it costs, and options A and B** (question `a9016692b85e`, decision
+`3cacdd00ad77`; measured in PR 3a). Keeping the index on every command costs, in release builds on
 a small Ground, about 6 ms more CPU per write (8.9 against 15.2 ms) and about
 3.5 ms per read (8.4 against 11.9 ms). Of a read's share, opening the index
 and its WAL is about 1 ms, the 256 shard stats and the clock about 1.2 ms, and
@@ -444,18 +452,27 @@ the reconcile about 1 ms; a write's refresh opens a second connection and
 syncs.
 In the test table the larger cost is the directory fsyncs above, which main
 never makes: on ext4 each is a journal commit that parallel tests queue
-behind. Paired runs on one box put PR 2's nextest time at 1.3 to 1.6 times
-main's. PR 3, which moves reads onto the index, measures two changes first,
-each against main in paired runs, with the target that the table's nextest
-time is within 20% of main's:
+behind. PR 2's paired runs on one box put its nextest time at 1.32 to 1.68
+times main's (handling note `6e7cf0dfd0bb`). PR 3a measured two changes, each
+against main in paired runs, with the target that the table's nextest time is
+within 20% of main's:
 
 - **(A) A write's refresh doesn't index.** The write leaves its shard dirty,
   and the next open's refresh indexes it and syncs each dirty shard once,
-  however many writes came before. Writes come back near main's cost, and
-  reads pay the syncs, batched. This changes the write order above.
+  however many writes came before. This changes the write order above.
 - **(B) Only commands that read from the index refresh it**, with writes,
-  `verify` and the full check: in PR 3 that is the reads moved onto it,
-  which then skip the full open (about 3 ms of a read today).
+  `verify` and the full check.
+
+Neither is adopted. On two boxes, each running every variant with the order
+reversed between them, against main from just before the index (0e4d153d4),
+the nextest time in seconds was: main 256 and 281, PR 3a's head 265 and 303
+(4–8% over), A 304 and 264, B 293 and 269. Against today's main, which has
+the index, on two more boxes: main 1,217 and 433, the head 1,264 and 456, A
+1,324 and 491, B 1,696 and 455, A and B together 464 on the second. A run's
+place in its box's order moves it more than either option does (one box
+slowed at every run), A was slower than the head on three boxes of four,
+and B's gain is within the noise. The head is within the 20% target, so the
+write order stays, and 3b revisits B only as part of serving reads.
 
 A single `syncfs` per commit on Linux in place of per-path fsyncs was measured
 no faster, and isn't pursued.
@@ -554,8 +571,8 @@ is SQLite's documented corruption case.
   - Every row a read or a refresh uses is checked against its `ck`: rows it
     returns, rows it joins through (an `agent` key, a `parent` or `child` edge),
     the `head` rows, the `shard` stamps freshness compares, and each `meta`
-    value it reads (`schema_version`, ground, device and inode, `derived_stale`,
-    `fs_clock`).
+    value it reads (`schema_version`, ground, device and inode, `key`, `ids`,
+    `derived_stale`, `fs_clock`).
   - `meta`'s checksums are checked before any of its values is compared, so a
     damaged `schema_version` is damage, not another version's file.
   - A returned row is also checked against the query that asked for it: the ids
@@ -587,9 +604,11 @@ write never touch the index files. They read through the full path (section 5,
 Opens that can't write).
 
 **`bracken serve`** adds contributions through `Store::import`, outside
-`Refreshing`. Those objects are found by freshness on the next open, by serve or
-by anyone else. PR 3, which reads through the index, adds the write-path commit
-after serve's imports, under the same order as above.
+`Refreshing`. After an import that added something, and after its first-seen
+log is written, serve makes the write path's commit (PR 3a): no stamps, the
+shards' rows deleted, and every object the import wrote, synced by the store
+before its rename, not synced again. It is best effort: if it fails, the next
+open finds those objects by freshness, as before.
 
 ## 7. Trust and the oracle
 
@@ -677,22 +696,22 @@ Each property maps to a test, in PR 2 unless marked PR 3:
 | Clock | stamps are judged against `cache/clock`'s mtime: a local clock offset changes nothing; with `fs_clock` ahead of *T*, every shard is dirty on that same open, before any stamp is compared; a `cache/clock` that can't be written records no stamps |
 | Filesystems | an unlisted filesystem type records no stamps |
 | mtime reset | a shard whose mtime is put back is still dirty (ctime) |
-| Write order | a write's transaction leaves its shard without a row; the write's own object and shard directory are fsynced by the index transaction (the store syncs only the file) |
+| Write order | a write's transaction leaves its shard without a row; the index transaction fsyncs the write's shard directory, `objects/` only for a shard new to the index, and every object it adds but those the write's own store synced (the store syncs only the file) |
 | Sync before commit | with every sync failing, a first build, a rebuild, a freshness refresh and a write's refresh each commit nothing; with syncs working, each syncs every object it names, its shard and `objects/` |
 | Reads write nothing | a refresh that records and adds nothing leaves the index file and its WAL byte for byte unchanged |
 | The WAL stays bounded | across 80 commands that each commit, the WAL never passes twice the truncation limit; a refresh that writes nothing leaves even a WAL past the limit as it was |
 | Process crash | a store dropped after the object write and before the index commit (and a real abort, through a debug-only hook) is repaired on the next open |
 | Crash mid-rebuild | a rebuild rolled back leaves the old index or none, never half of one |
-| Concurrency | several processes refreshing a stale, missing or damaged index at once agree, and each object is added once |
+| Concurrency | several processes refreshing a stale, missing or damaged index at once agree, and each object is added once; eight connections opening a new index file at once all succeed, in WAL mode, leaving no private file (PR 3a) |
 | Rebuild under an open connection | a rebuild, or a move to a new generation, while another connection reads: both answer what the full computation gives |
 | Damage | a file that isn't a database moves to a new generation; a schema version or ground mismatch rebuilds; SQLITE_BUSY falls back without a rebuild |
-| Value corruption | a byte changed in a row of each table fails that row's checksum on read, rebuilds the index, and the read's answer equals the full computation's (as `tests/snapshot.rs` does for the snapshot). The cases include an `agent` key, a `head` row, a `parent` and a `child` edge, a `shard` stamp, and each `meta` value: `schema_version`, ground, `file` (device and inode), `derived_stale` and `fs_clock`. A row deleted with a clean stamp fails the full check |
+| Value corruption | a byte changed in a row of each table fails that row's checksum on read, rebuilds the index, and the read's answer equals the full computation's (as `tests/snapshot.rs` does for the snapshot). The cases include an `agent` key, a `head` row, a `parent` and a `child` edge, a `shard` stamp, and each `meta` value: `schema_version`, ground, `file` (device and inode), `derived_stale`, `fs_clock`, `ids` and `key`. A row deleted with a clean stamp fails the full check |
 | Schema versions | two schema versions alternating on one Ground don't rebuild each other's file |
 | Widths | `timestamp_ms` = u64::MAX indexes, and orders after every smaller value |
 | Read-only | `bracken view` and a replica with a read-only `cache/` leave every file under `cache/` unchanged, index files included, and answer as the full path does |
 | Foreign file | a linked index file is never written through; a copied or checked-out index (another inode) is rebuilt |
 | Found objects are checked | a forged or orphan object arriving by freshness refuses the open as `Store::open_trusting_with` does (PR 3) |
-| serve | objects serve imports are found by the next open (PR 2); serve's write-path commit (PR 3) |
+| serve | objects serve imports are found by the next open (PR 2); serve's own commit indexes them before any other command opens the replica (PR 3a) |
 
 ## 9. Exit metric
 

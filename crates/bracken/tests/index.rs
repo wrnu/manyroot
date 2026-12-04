@@ -114,3 +114,36 @@ fn a_pulled_replica_and_verify_pass_the_full_check() {
         full_check(dir, &["heads", "--json"]);
     }
 }
+
+/// Section 6, `bracken serve`: what a server imports is indexed by the server's own commit, before any
+/// other command opens its replica.
+#[test]
+fn what_serve_imports_is_indexed_by_serve() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    ok(tmp.path(), &["init", "--dir", a.to_str().expect("utf-8")]);
+    ok(&a, &["id", "new", "alice"]);
+    ok(&a, &["claim", "seed", "--as", "alice"]);
+    let bundle = tmp.path().join("g.bundle");
+    ok(&a, &["export", bundle.to_str().expect("utf-8")]);
+    ok(tmp.path(), &["join", bundle.to_str().expect("utf-8"), "--dir", b.to_str().expect("utf-8")]);
+    ok(&b, &["log"]);
+    assert!(!index_files(&b).is_empty(), "b has an index");
+    let sent: Vec<String> =
+        (0..3).map(|i| written(&ok(&a, &["claim", &format!("sent {i}"), "--tag", "note", "--as", "alice"]))).collect();
+    let alice = ok(&a, &["id", "list", "--json"]);
+    let alice: serde_json::Value = serde_json::from_str(&alice).expect("json");
+    let key = alice[0]["agent"].as_str().expect("a key").to_owned();
+    let allow = tmp.path().join("allow");
+    std::fs::write(&allow, format!("{key} alice\n")).expect("an allowlist");
+    let seen = tmp.path().join("first-seen.jsonl");
+    let bin = env!("CARGO_BIN_EXE_bracken");
+    let (allow_s, seen_s, b_s) =
+        (allow.to_str().expect("utf-8"), seen.to_str().expect("utf-8"), b.to_str().expect("utf-8"));
+    ok(&a, &["sync", "--exec", bin, "--dir", b_s, "serve", "--allow", allow_s, "--first-seen", seen_s, "--stdio"]);
+    for id in &sent {
+        assert!(indexed(&b, id), "{id} indexed by serve, before any other command opened b");
+    }
+    full_check(&b, &["log", "--json"]);
+    full_check(&b, &["heads", "--json"]);
+}

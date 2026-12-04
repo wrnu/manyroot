@@ -14,8 +14,10 @@
 //! stamp is recorded only if it's more than [`RACY_NS`] older than *T*, only on allow-listed local
 //! filesystems, and only after its directory (and any objects found in it) were synced.
 //!
-//! **Writes** (section 6). The store syncs an object and its shard directory before the index commits
-//! it, and the write's transaction deletes that shard's row, so the next open lists it again.
+//! **Writes** (section 6). The store syncs an object's file before its rename, as on main. The index's
+//! commit is the one place its durability is enforced: before it commits, it syncs every object it names
+//! (except those this command's own store wrote and synced), their shard directories, and `objects/` for a
+//! shard new to the index. A write's transaction deletes that shard's row, so the next open lists it again.
 //!
 //! **Rebuilds** happen in place, in one transaction. A file SQLite calls corrupt, or one whose schema
 //! version doesn't match its name, is never touched again: the next generation's file is made beside it.
@@ -30,12 +32,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use manyroot::{Body, BodyKind, Contribution, ContributionId, RelationKind, Store, Verdict};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
-/// Bumped whenever the schema or what a row means changes. Each version has its own files.
-pub const SCHEMA_VERSION: i64 = 1;
+/// Bumped whenever the schema or what a row means changes. Each version has its own files. Version 2 adds
+/// `fwd_to`, for relations asked by their `to` end (section 4).
+pub const SCHEMA_VERSION: i64 = 2;
 /// How much older than *T* a shard's stamp must be before it's recorded (git's racy-index rule).
 pub const RACY_NS: i128 = 2_000_000_000;
 const BUSY: Duration = Duration::from_secs(10);
@@ -56,6 +59,7 @@ CREATE TABLE ref    (target INTEGER NOT NULL, rkind INTEGER NOT NULL, src INTEGE
                      PRIMARY KEY (target, rkind, src)) WITHOUT ROWID;
 CREATE TABLE fwd    (src_end INTEGER NOT NULL, rkind INTEGER NOT NULL, rel INTEGER NOT NULL,
                      to_end INTEGER NOT NULL, ck BLOB NOT NULL, PRIMARY KEY (src_end, rkind, rel)) WITHOUT ROWID;
+CREATE INDEX fwd_to ON fwd(to_end, rkind);
 CREATE TABLE hidden (seq INTEGER PRIMARY KEY, ck BLOB NOT NULL);
 CREATE TABLE shard  (n INTEGER PRIMARY KEY, present INTEGER NOT NULL, mtime_s INTEGER, mtime_ns INTEGER,
                      ctime_s INTEGER, ctime_ns INTEGER, ino BLOB, dev BLOB, ck BLOB NOT NULL);
@@ -352,15 +356,13 @@ pub fn path(dir: &Path) -> Result<PathBuf> {
 /// so the next generation is used (security review note 2). The connection distrusts the file's schema:
 /// no SQL functions run from it, and defensive mode refuses writes that could corrupt it (note 5).
 fn open_db(path: &Path, busy: Duration) -> Result<Connection> {
-    if let Ok(m) = std::fs::symlink_metadata(path)
-        && !m.file_type().is_file()
-    {
-        return Err(NotAFile.into());
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => return Err(NotAFile.into()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_in_wal(path)?,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.pragma_update(None, "trusted_schema", "OFF")?;
@@ -370,10 +372,52 @@ fn open_db(path: &Path, busy: Duration) -> Result<Connection> {
     // so the index falls behind and freshness finds again what it lacks.
     conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.busy_timeout(busy)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // Every index file is made in WAL mode (create_in_wal), which the file's header keeps, so this only
+    // reads it. Changing the mode needs an exclusive lock that SQLite doesn't wait for.
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cell_size_check", "ON")?;
     Ok(conn)
+}
+
+/// Makes the index file at `path`, already in WAL mode, if no one else has: built under a private name
+/// beside it and hard-linked into place, which fails if `path` appeared meanwhile, then that name removed.
+/// Processes that opened a new file together and each switched it to WAL got SQLITE_BUSY, which SQLite
+/// returns for a journal-mode change without waiting, or an I/O error while one was still in
+/// rollback-journal mode (stress runs of `concurrent_refreshes_agree_and_add_each_object_once`).
+fn create_in_wal(path: &Path) -> Result<()> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("no random name for a new index file: {e}"))?;
+    let name = path.file_name().context("an index path has a file name")?.to_string_lossy();
+    let private = path.with_file_name(format!(".{name}.{}.new", hex(&nonce)));
+    let made = (|| -> Result<()> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(&private, flags)?;
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        ensure!(mode.eq_ignore_ascii_case("wal"), "a new index file stayed in {mode} mode");
+        // Closing the only connection checkpoints and removes the -wal and -shm; the header keeps WAL.
+        conn.close().map_err(|(_, e)| e)?;
+        match std::fs::hard_link(&private, path) {
+            Ok(()) => Ok(()),
+            // Another process made it first: theirs is used.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("linking a new index file to {}", path.display())),
+        }
+    })();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", private.display()));
+    }
+    made
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// SQLite saying the file isn't a sound database: a new generation (section 6, Rebuilds).
@@ -1064,8 +1108,9 @@ fn count(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 /// Empties the index and fills it from `store` inside the caller's transaction (section 6, Rebuilds):
-/// concurrent readers see the old index or the new one. Stamps are recorded from `before`, as step 6 says;
-/// what a rebuild syncs is the shard directories whose stamps it records, not every object file.
+/// concurrent readers see the old index or the new one. Stamps are recorded from `before`, as step 6 says.
+/// Before the commit it syncs every object it names, their shard directories, the directories whose stamps
+/// it records, and `objects/` (section 6, Order).
 fn rebuild_in(
     tx: &Connection,
     dir: &Path,
@@ -1594,8 +1639,8 @@ fn actual(conn: &Connection) -> Result<Answers> {
             a.forward.insert((id(f)?, k, id(rel)?, id(t)?));
         }
     }
+    // Every meta row's checksum was checked when the digest was compared, above.
     read_shards(conn)?;
-    read_meta(conn)?;
     Ok(a)
 }
 
