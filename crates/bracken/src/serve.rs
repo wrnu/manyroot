@@ -292,7 +292,23 @@ impl Intake {
             self.broken = Some("a write to its replica failed".into());
             return Err(e.into());
         }
+        self.index(&report.added);
         Ok((report, refused))
+    }
+}
+
+impl Intake {
+    /// The index learns what this import added, as a write's own refresh does (docs/design/index-store.md
+    /// section 6): no stamps, its shards left dirty, and the objects the store just wrote, each synced
+    /// before its rename, not synced again. Best effort: what it misses, the next open finds by freshness.
+    fn index(&self, added: &[ContributionId]) {
+        let dir = self.store.dir();
+        if added.is_empty() || crate::snapshot::full_check() || !crate::index::usable(dir) {
+            return;
+        }
+        let written: HashSet<ContributionId> = added.iter().copied().collect();
+        let before = crate::index::Before::stats(dir);
+        let _ = crate::index::refresh_after_write(dir, &self.store, &before, &written);
     }
 }
 

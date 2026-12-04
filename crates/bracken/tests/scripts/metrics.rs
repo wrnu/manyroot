@@ -282,3 +282,332 @@ fn metrics_counts_escapes_and_perf_claims_and_posts_as_runner() {
     assert!(c["typed"]["data"]["week"].as_str().is_some_and(|w| w.len() == 10), "{c}");
     assert!(c["body"]["statement"].as_str().unwrap().starts_with("Metrics, week of "), "{c}");
 }
+
+/// --reviews (task 93818c8f5ca0, decision 5bacd1da24d0): finding precision by reviewer, model, severity and
+/// change class, and the two reviews' overlap on dual-reviewed pr heads, read-only. Six pr claims: #1 typed with
+/// class protocol, #2 naming 'Class: merge-gate tooling', #3 'Class: not protocol' (no known class), and #4 to
+/// #6 untyped. #1 to #5 have review evidence from both reviewer and security; #6 from security only, as its
+/// reviewer's evidence was retracted. #1 has a confirmed finding from each role (both found), #2 a confirmed
+/// and a rejected one from reviewer (reviewer only), #3 a confirmed one from security (security only), #4
+/// none and two passes (neither), #5 none confirmed and a security fail; #6's confirmed finding counts in the
+/// precision but not the overlap. Models come from the finding author's latest review evidence on its pr
+/// claim; one from the manager, contradicting nothing, is other, unknown and untriaged.
+#[test]
+fn metrics_reviews_breaks_down_precision_and_overlap() {
+    let metrics = repo_root().join("scripts/metrics");
+    let (_tmp, dir) = repo(&[("scripts/metrics", &metrics)], ".bracken/\n", |_| {});
+    bk(&dir, &["init", "--name", "metrics"]);
+    for who in ["manager", "builder", "reviewer", "security"] {
+        bk(&dir, &["id", "new", who]);
+    }
+    let first = |out: String| out.lines().next().unwrap().to_owned();
+    let sha = "1".repeat(40);
+    let p1 = first(bk(
+        &dir,
+        &[
+            "claim",
+            &format!("PR #1 a @ {sha}: typed"),
+            "--type",
+            "pr",
+            "--attr",
+            "pr=1",
+            "--attr",
+            "branch=a",
+            "--attr",
+            &format!("sha={sha}"),
+            "--attr",
+            "class=protocol",
+            "--as",
+            "builder",
+        ],
+    ));
+    let pr = |text: &str| bk(&dir, &["claim", text, "--tag", "pr", "--as", "builder"]);
+    let p2 = pr("PR #2 b @ 2222: gate. Class: merge-gate tooling (risky).");
+    let p3 = pr("PR #3 c @ 3333: scripts. Class: not protocol.");
+    let p4 = pr("PR #4 d @ 4444: clean");
+    let p5 = pr("PR #5 e @ 5555: failed");
+    let p6 = pr("PR #6 f @ 6666: one review");
+    let evidence = |on: &str, verdict: &str, method: &str, who: &str| {
+        bk(&dir, &["evidence", on, verdict, "--method", method, "--as", who])
+    };
+    for p in [&p1, &p2, &p3, &p4, &p5] {
+        evidence(p, "pass", "security review (Claude-Opus-5-5) @ x", "security");
+    }
+    evidence(&p2, "fail", "independent review (old-model) @ x", "reviewer");
+    for p in [&p1, &p2, &p3, &p4, &p5] {
+        evidence(p, "pass", "independent review (gemini-4-neon) @ x", "reviewer");
+    }
+    // A reviewer's test run isn't a review; #5's security fail is its latest verdict.
+    evidence(&p4, "fail", "cargo test --workspace @ x", "reviewer");
+    evidence(&p5, "fail", "security review (claude-opus-5-5) @ y", "security");
+    evidence(&p6, "pass", "security review (claude-opus-5-5) @ x", "security");
+    let gone = evidence(&p6, "pass", "independent review (gemini-4-neon) @ x", "reviewer");
+    bk(&dir, &["retract", &gone, "--as", "reviewer"]);
+
+    let finding = |text: &str, on: Option<&str>, who: &str, triage: Option<&str>| {
+        let id = bk(&dir, &["claim", text, "--tag", "finding", "--as", who]);
+        if let Some(on) = on {
+            bk(&dir, &["relate", &id, "contradicts", on, "--as", who]);
+        }
+        if let Some(v) = triage {
+            bk(&dir, &["evidence", &id, v, "--method", "triage", "--as", "manager"]);
+        }
+    };
+    // Typed severity wins over the prose ('low' here).
+    let typed = first(bk(
+        &dir,
+        &[
+            "claim",
+            "a.rs:1 low-level parsing breaks",
+            "--type",
+            "finding",
+            "--attr",
+            "severity=high",
+            "--attr",
+            "label=confirmed",
+            "--contradicts",
+            &p1,
+            "--as",
+            "reviewer",
+        ],
+    ));
+    bk(&dir, &["evidence", &typed, "pass", "--method", "triage", "--as", "manager"]);
+    finding("Finding (security, PR #1): b.rs:2, Severity: Medium. It breaks", Some(&p1), "security", Some("pass"));
+    finding("c.rs:3 low: a rejected one", Some(&p2), "reviewer", Some("fail"));
+    finding("c.rs:4 minor: a confirmed one", Some(&p2), "reviewer", Some("pass"));
+    finding("d.rs:5 CRITICAL: security alone", Some(&p3), "security", Some("pass"));
+    finding("e.rs:6 medium: rejected", Some(&p5), "security", Some("fail"));
+    finding("f.rs:7 high: one review", Some(&p6), "security", Some("pass"));
+    finding("A note with no level", None, "manager", None);
+
+    let before = bk(&dir, &["log", "--json"]);
+    let today = date_from_now(7);
+    let out = run(&dir, "scripts/metrics", &["--reviews", "--today", &today, "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r = &got["reviews"];
+    // A whole precision is printed as 1, not 1.0, so it is given as an integer.
+    fn tally(real: u64, rejected: u64, untriaged: u64, precision: impl Into<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({"real": real, "rejected": rejected, "untriaged": untriaged, "precision": precision.into()})
+    }
+    assert_eq!(r["findings"], tally(5, 2, 1, 0.714), "{r}");
+    // The reviews' totals are findings_real's, and the week's keys stay.
+    assert_eq!(got["findings_real"], 5, "{got}");
+    assert_eq!(got["findings_rejected"], 2, "{got}");
+    assert_eq!(r["by_reviewer"]["reviewer"], tally(2, 1, 0, 0.667), "{r}");
+    assert_eq!(r["by_reviewer"]["security"], tally(3, 1, 0, 0.75), "{r}");
+    assert_eq!(r["by_reviewer"]["other"], tally(0, 0, 1, None::<f64>), "{r}");
+    assert_eq!(r["by_model"]["gemini-4-neon"], tally(2, 1, 0, 0.667), "{r}");
+    assert_eq!(r["by_model"]["claude-opus-5-5"], tally(3, 1, 0, 0.75), "{r}");
+    assert_eq!(r["by_model"]["unknown"], tally(0, 0, 1, None::<f64>), "{r}");
+    assert!(r["by_model"].get("old-model").is_none(), "{r}");
+    assert_eq!(r["by_severity"]["critical"], tally(1, 0, 0, 1), "{r}");
+    assert_eq!(r["by_severity"]["high"], tally(2, 0, 0, 1), "{r}");
+    assert_eq!(r["by_severity"]["medium"], tally(1, 1, 0, 0.5), "{r}");
+    assert_eq!(r["by_severity"]["low"], tally(1, 1, 0, 0.5), "{r}");
+    assert_eq!(r["by_severity"]["unknown"], tally(0, 0, 1, None::<f64>), "{r}");
+    assert_eq!(r["by_class"]["protocol"], tally(2, 0, 0, 1), "{r}");
+    assert_eq!(r["by_class"]["merge-gate"], tally(1, 1, 0, 0.5), "{r}");
+    assert_eq!(r["by_class"]["unknown"], tally(2, 1, 1, 0.667), "{r}");
+    let dual = serde_json::json!({
+        "dual_reviewed_heads": 5, "both_found": 1, "reviewer_only": 1, "security_only": 1, "neither_found": 1,
+        "no_confirmed_with_fail": 1, "reviewer_confirmed": 2, "security_confirmed": 2,
+    });
+    assert_eq!(r["dual_review"], dual, "{r}");
+    assert_eq!(r["window"], got["week"], "{r}");
+
+    // --all reads the whole history; a week with nothing in it counts nothing.
+    let out = run(&dir, "scripts/metrics", &["--reviews", "--all", "--week", "2020-01-06", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "--all with --week: {}", text(&out));
+    let out = run(&dir, "scripts/metrics", &["--reviews", "--week", "2020-01-06", "--json"]);
+    let empty: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(empty["reviews"]["findings"], tally(0, 0, 0, None::<f64>), "{empty}");
+    assert_eq!(empty["reviews"]["dual_review"]["dual_reviewed_heads"], 0, "{empty}");
+    let out = run(&dir, "scripts/metrics", &["--reviews", "--all", "--today", "2020-01-08", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(all["reviews"]["window"], "all", "{all}");
+    assert_eq!(all["reviews"]["findings"], tally(5, 2, 1, 0.714), "{all}");
+    assert_eq!(all["reviews"]["dual_review"], dual, "{all}");
+    assert_eq!(all["findings_real"], 0, "--all widened the week's keys: {all}");
+
+    let out = run(&dir, "scripts/metrics", &["--reviews", "--all"]);
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success() && report.starts_with("Reviews, all time: findings 5 real / 2 rejected"), "{report}");
+    for part in
+        ["by model: ", "gemini-4-neon 2 real / 1 rejected / 0 untriaged, precision 0.667", "dual-reviewed heads 5"]
+    {
+        assert!(report.contains(part), "lacks {part:?}: {report}");
+    }
+    assert_eq!(bk(&dir, &["log", "--json"]), before, "metrics --reviews wrote to the Ground");
+}
+
+/// Without --reviews, metrics is as it was: no 'reviews' key and one line; --reviews --json only adds the key,
+/// with every other key's value unchanged; --all needs --reviews, and --post takes neither.
+#[test]
+fn metrics_without_reviews_is_unchanged() {
+    let metrics = repo_root().join("scripts/metrics");
+    let (_tmp, dir) = repo(&[("scripts/metrics", &metrics)], ".bracken/\n", |_| {});
+    put(&dir, "a", "a");
+    commit_all(&dir, "Add a (#1)");
+    bk(&dir, &["init", "--name", "metrics"]);
+    for who in ["manager", "reviewer"] {
+        bk(&dir, &["id", "new", who]);
+    }
+    let finding = bk(&dir, &["claim", "a:1 low: x", "--tag", "finding", "--as", "reviewer"]);
+    bk(&dir, &["evidence", &finding, "pass", "--method", "triage", "--as", "manager"]);
+    let today = date_from_now(7);
+    let out = run(&dir, "scripts/metrics", &["--today", &today, "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let plain: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(plain.get("reviews").is_none(), "{plain}");
+    let out = run(&dir, "scripts/metrics", &["--today", &today, "--json", "--reviews"]);
+    let mut with: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(with["reviews"].is_object(), "{with}");
+    with.as_object_mut().unwrap().remove("reviews");
+    assert_eq!(with, plain);
+    let out = run(&dir, "scripts/metrics", &["--today", &today]);
+    let line = String::from_utf8(out.stdout).unwrap();
+    assert!(line.starts_with("Metrics, week of ") && line.lines().count() == 1 && !line.contains("Reviews"), "{line}");
+    for args in [&["--all"][..], &["--all", "--json"], &["--reviews", "--post"], &["--all", "--post"]] {
+        let out = run(&dir, "scripts/metrics", args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+    }
+}
+
+/// --reviews counts only live records (findings c027f5464fb5, e8f81d20ce49, ef15b63f6e70), reads a review by
+/// the word review in any case (1d3961ee3a74), and prints no control character from a method (797eb7e73e59).
+/// pA is reviewed by both roles: reviewer has three confirmed findings on it (one moved there from pD by
+/// retracting its first contradicts relation), and a fourth retracted; security has two confirmed (one triaged
+/// fail then pass, one pass then a retracted fail) and one whose only triage was retracted. pB is dual-reviewed
+/// but retracted, so its finding has no model or class. pC's reviewer only ran a test '(reviewer)', so it isn't
+/// dual-reviewed. pE's security method hides an escape sequence in its model, which reads as unknown.
+#[test]
+fn metrics_reviews_counts_only_live_records() {
+    let metrics = repo_root().join("scripts/metrics");
+    let (_tmp, dir) = repo(&[("scripts/metrics", &metrics)], ".bracken/\n", |_| {});
+    bk(&dir, &["init", "--name", "metrics"]);
+    for who in ["manager", "builder", "reviewer", "security"] {
+        bk(&dir, &["id", "new", who]);
+    }
+    let pr = |text: &str| bk(&dir, &["claim", text, "--tag", "pr", "--as", "builder"]);
+    let evidence = |on: &str, verdict: &str, method: &str, who: &str| {
+        bk(&dir, &["evidence", on, verdict, "--method", method, "--as", who])
+    };
+    let [pa, pb, pc, pd, pe] = ["a", "b", "c", "d", "e"].map(|b| pr(&format!("PR #1 {b} @ 1111: CLASS: Storage")));
+    for p in [&pa, &pb, &pd] {
+        evidence(p, "pass", "Independent Review (Gemini-4-Neon) @ x", "reviewer");
+    }
+    for p in [&pa, &pb, &pc, &pd] {
+        evidence(p, "pass", "security review (claude-opus-5-5) @ x", "security");
+    }
+    evidence(&pc, "pass", "cargo test --workspace (reviewer) @ x", "reviewer");
+    evidence(&pe, "pass", "security review (gem\u{1b}]0;PWN\u{7}\nby model: forged) @ x", "security");
+    bk(&dir, &["retract", &pb, "--as", "builder"]);
+
+    let triage = |on: &str, verdict: &str| evidence(on, verdict, "triage", "manager");
+    let finding = |text: &str, on: &str, who: &str| {
+        let id = bk(&dir, &["claim", text, "--tag", "finding", "--as", who]);
+        bk(&dir, &["relate", &id, "contradicts", on, "--as", who]);
+        id
+    };
+    for n in 1..=2 {
+        let f = finding(&format!("a.rs:{n} low: confirmed"), &pa, "reviewer");
+        triage(&f, "pass");
+    }
+    let gone = finding("a.rs:3 low: retracted", &pa, "reviewer");
+    triage(&gone, "pass");
+    bk(&dir, &["retract", &gone, "--as", "reviewer"]);
+    let moved = bk(&dir, &["claim", "a.rs:4 low: moved", "--tag", "finding", "--as", "reviewer"]);
+    let wrong = bk(&dir, &["relate", &moved, "contradicts", &pd, "--as", "reviewer"]);
+    bk(&dir, &["retract", &wrong, "--as", "reviewer"]);
+    bk(&dir, &["relate", &moved, "contradicts", &pa, "--as", "reviewer"]);
+    triage(&moved, "pass");
+    let undone = finding("b.rs:1 low: triage retracted", &pa, "security");
+    let t = triage(&undone, "pass");
+    bk(&dir, &["retract", &t, "--as", "manager"]);
+    let changed = finding("b.rs:2 low: fail then pass", &pa, "security");
+    triage(&changed, "fail");
+    triage(&changed, "pass");
+    let kept = finding("b.rs:3 low: pass then a retracted fail", &pa, "security");
+    triage(&kept, "pass");
+    let t = triage(&kept, "fail");
+    bk(&dir, &["retract", &t, "--as", "manager"]);
+    let orphan = finding("c.rs:1 low: on a retracted pr", &pb, "reviewer");
+    triage(&orphan, "pass");
+    let hidden = finding("e.rs:1 low: hidden model", &pe, "security");
+    triage(&hidden, "pass");
+
+    let out = run(&dir, "scripts/metrics", &["--reviews", "--all", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r = &got["reviews"];
+    let tally = |real: u64, rejected: u64, untriaged: u64| {
+        let precision = if real + rejected == 0 { serde_json::Value::Null } else { serde_json::json!(1) };
+        serde_json::json!({"real": real, "rejected": rejected, "untriaged": untriaged, "precision": precision})
+    };
+    assert_eq!(r["findings"], tally(7, 0, 1), "{r}");
+    assert_eq!(r["by_model"]["gemini-4-neon"], tally(3, 0, 0), "{r}");
+    assert_eq!(r["by_model"]["claude-opus-5-5"], tally(2, 0, 1), "{r}");
+    assert_eq!(r["by_model"]["unknown"], tally(2, 0, 0), "{r}");
+    assert_eq!(r["by_model"].as_object().unwrap().len(), 3, "{r}");
+    assert_eq!(r["by_class"]["storage"], tally(6, 0, 1), "{r}");
+    assert_eq!(r["by_class"]["unknown"], tally(1, 0, 0), "{r}");
+    let dual = serde_json::json!({
+        "dual_reviewed_heads": 2, "both_found": 1, "reviewer_only": 0, "security_only": 0, "neither_found": 1,
+        "no_confirmed_with_fail": 0, "reviewer_confirmed": 3, "security_confirmed": 2,
+    });
+    assert_eq!(r["dual_review"], dual, "{r}");
+
+    let out = run(&dir, "scripts/metrics", &["--reviews", "--all"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(!report.chars().any(|c| c.is_control() && c != '\n') && !report.contains("forged"), "{report:?}");
+    assert_eq!(report.lines().count(), 7, "{report}");
+}
+
+/// --reviews stays linear on long Ground text (findings 748a1bed6afa, e59772be2e46, 96f7365f6008): eight pr
+/// claims whose statements repeat 'class: foo ' for about 120 KB, and two review methods repeating 'review ' as
+/// long (Linux refuses one argument over 128 KB, so the text is spread over several), each pr with a confirmed
+/// finding. Round 2's global class match took about 6 s on each such statement here (it grows with the square
+/// of the length), so a bound well above a linear run's time catches it.
+#[test]
+fn metrics_reviews_is_linear_on_long_text() {
+    let metrics = repo_root().join("scripts/metrics");
+    let (_tmp, dir) = repo(&[("scripts/metrics", &metrics)], ".bracken/\n", |_| {});
+    bk(&dir, &["init", "--name", "metrics"]);
+    for who in ["manager", "builder", "reviewer", "security"] {
+        bk(&dir, &["id", "new", who]);
+    }
+    let finding = |on: &str| {
+        let f = bk(&dir, &["claim", "a.rs:1 low: x", "--tag", "finding", "--as", "reviewer"]);
+        bk(&dir, &["relate", &f, "contradicts", on, "--as", "reviewer"]);
+        bk(&dir, &["evidence", &f, "pass", "--method", "triage", "--as", "manager"]);
+    };
+    let long_class = "class: foo ".repeat(11_000);
+    for n in 0..8 {
+        let p = bk(
+            &dir,
+            &["claim", &format!("PR #{n} a @ 1111: {long_class}Class: storage"), "--tag", "pr", "--as", "builder"],
+        );
+        finding(&p);
+    }
+    let long_review = format!("{} @ x", "review ".repeat(17_000));
+    for n in 0..2 {
+        let p = bk(&dir, &["claim", &format!("PR #1{n} b @ 2222: Class: protocol"), "--tag", "pr", "--as", "builder"]);
+        bk(&dir, &["evidence", &p, "pass", "--method", "security review (claude-opus-5-5) @ x", "--as", "security"]);
+        bk(&dir, &["evidence", &p, "pass", "--method", &long_review, "--as", "reviewer"]);
+        finding(&p);
+    }
+    let start = std::time::Instant::now();
+    let out = run(&dir, "scripts/metrics", &["--reviews", "--all", "--json"]);
+    let took = start.elapsed();
+    assert!(out.status.success(), "{}", text(&out));
+    let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r = &got["reviews"];
+    assert_eq!(r["by_class"]["storage"]["real"], 8, "{r}");
+    assert_eq!(r["by_class"]["protocol"]["real"], 2, "{r}");
+    assert_eq!(r["by_model"]["unknown"]["real"], 10, "{r}");
+    assert_eq!(r["dual_review"]["dual_reviewed_heads"], 2, "{r}");
+    assert!(took < std::time::Duration::from_secs(20), "metrics --reviews took {took:?} on long text");
+}

@@ -70,11 +70,15 @@ scripts/bk claim "PR #<n> <branch> @ <sha>: <title>. Weave proposal <id>" --type
 | `pr` | `pr` (number), `branch`, `sha` (40 hex); optional `weave` (64 hex), `class` | a statement starting `PR #<pr> <branch> @ <sha>: ` and, with `weave`, ending `Weave proposal <weave>`; a statement naming a proposal gives it as `weave`, the one scripts/weave-gate reads |
 | `finding` | `severity` (low, medium, high, critical), `label` (confirmed, possible); optional `at` | `--contradicts <id>` |
 | `triage` | `disposition` (confirmed, rejected, deferred) | `--ref finding=<id>`; deferred: also `--ref task=<id>` |
-| `task` | optional `agent`, `class`, `branch` | tagged `deferred`: `--depends-on <finding>` |
-| `decision` | `source` (owner, manager), `date` (YYYY-MM-DD) | |
+| `task` | optional `agent`, `class`, `branch`, `scope` (scopes), `touches` (footprint) | tagged `deferred`: `--depends-on <finding>` |
+| `decision` | `source` (owner, manager), `date` (YYYY-MM-DD); optional `scope` (scopes) | |
 | `experiment` | `metric`, `baseline`, `target` (numbers), `expires` (date) | a `rule:` line; any `metric:`, `baseline:`, `target:` or `expires:` line agrees with its key |
 | `metric` (plain tag `metrics`) | `week` (date of the Monday) | |
-| `note`, `question`, `answer`, `report`, `gotcha`, `preference`, `reference`, `process`, `misfire`, `plan` | none | |
+| `digest` | `scope` (scopes), `of` (the type it summarises), `count` (number of sources) | `--depends-on <source>` for each source ([brief-and-intents.md](design/brief-and-intents.md) 2.2) |
+| `gotcha`, `preference`, `reference` | optional `scope` (scopes) | |
+| `note`, `question`, `answer`, `report`, `process`, `misfire`, `plan` | none | |
+
+*Scopes* are 1 to 8 words (letters, digits and `._/-`) joined by `+`, none repeated: `--attr scope=weave+merge-gate`. `all` and `archive` are reserved and stand alone. This team's vocabulary (decision `85c683e6bd88`) is `weave`, `ground`, `merge-gate`, `eval`, `view`, `protocol` and `process`, a convention `bracken` doesn't check. A *footprint* (`touches`, brief-and-intents.md 3.3) is 1 to 16 entries joined by `+`, at most 256 bytes: each entry is `/`-separated segments with no empty, `.` or `..` segment, no `*` and no leading `/`; or `*` alone, meaning everything: `--attr touches=crates/bracken/src+docs/cli.md`.
 
 The team server judges `type:<name>` by its plain tag as well, so a scope forbidding `decision` forbids `type:decision`. `scripts/merge` and `scripts/weave-gate` read a claim typed exactly `pr` from its typed fields (refusing one whose fields don't conform, and treating any other type, `bracken.pr` included, as not a pr claim), and an untyped one from its statement, as before; `scripts/merge` reads an experiment typed `experiment` by its `expires` key, and makes its Ground reads in one `bracken batch`. `scripts/gate-replay` replays the last merges under an older ref's scripts and this checkout's and diffs every verdict (the manager's to run). `scripts/metrics` reads typed pr and experiment claims the same way.
 
@@ -83,7 +87,7 @@ The team server judges `type:<name>` by its plain tag as well, so a scope forbid
 ```toml
 [scope.runner]
 kinds = ["claim", "evidence"]
-forbidden_tags = ["pr", "finding", "triage", "task", "decision", "experiment", "note", "question", "answer", "report", "gotcha", "preference", "reference", "process", "misfire", "plan", "approval", "owner-review", "owner-ask", "weave-gate", "batch", "deferred"]
+forbidden_tags = ["pr", "finding", "triage", "task", "decision", "experiment", "note", "question", "answer", "report", "gotcha", "preference", "reference", "process", "misfire", "plan", "digest", "approval", "owner-review", "owner-ask", "weave-gate", "batch", "deferred"]
 ```
 
 The first typed experiment, process idea `5cae9af16145`, retiring nothing (it adds no rule here); the manager writes it once this lands (`tests/scripts/metrics.rs` writes the same record in a throwaway Ground):

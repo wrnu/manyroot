@@ -28,6 +28,11 @@ const MAX_VALUE: usize = 256;
 /// How much of an untrusted tag a message quotes, and how many problems a reading lists.
 const QUOTED: usize = 80;
 const MAX_PROBLEMS: usize = 20;
+/// The most scopes a `scope:` value joins, and the most entries a `touches:` footprint joins.
+const MAX_SCOPES: usize = 8;
+const MAX_ENTRIES: usize = 16;
+/// Scopes that combine with no other: `all` is every brief, `archive` none (brief-and-intents.md 2.2-2.3).
+const RESERVED_SCOPES: &[&str] = &["all", "archive"];
 
 /// An untrusted tag, quoted for a message: escaped, and cut to [`QUOTED`] characters.
 fn shown(tag: &str) -> String {
@@ -231,6 +236,13 @@ enum Kind {
     /// Anything a tag's value may hold.
     Text,
     OneOf(&'static [&'static str]),
+    /// Scopes: 1 to [`MAX_SCOPES`] [`Kind::Word`]s joined by `+`, none repeated, where the reserved `all` and
+    /// `archive` stand alone (brief-and-intents.md 2.2). A tag holds one value per key, hence the `+`.
+    Words,
+    /// A `touches:` footprint (brief-and-intents.md 3.3): 1 to [`MAX_ENTRIES`] entries joined by `+`, at most
+    /// [`MAX_VALUE`] bytes in all. An entry is `/`-separated segments, none empty, `.`, `..` or holding `*`,
+    /// with no leading `/`; or `*` alone, the whole footprint, meaning everything.
+    Footprint,
 }
 
 impl Kind {
@@ -252,6 +264,18 @@ impl Kind {
             Kind::Word => !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b)),
             Kind::Text => true,
             Kind::OneOf(values) => values.contains(&v),
+            Kind::Words => words_fault(v).is_none(),
+            Kind::Footprint => footprint_fault(v).is_none(),
+        }
+    }
+
+    /// Why `v` isn't of this kind, as `key` holds it, or `None` if it is.
+    fn fault(self, key: &str, v: &str) -> Option<String> {
+        match self {
+            Kind::Words => words_fault(v),
+            Kind::Footprint => footprint_fault(v),
+            _ if self.holds(v) => None,
+            _ => Some(format!("{key} is {}", self.describe())),
         }
     }
 
@@ -265,8 +289,60 @@ impl Kind {
             Kind::Word => "letters, digits and ._/-".into(),
             Kind::Text => "text".into(),
             Kind::OneOf(values) => format!("one of {}", values.join(", ")),
+            Kind::Words => format!(
+                "1 to {MAX_SCOPES} scopes of letters, digits and ._/- joined by '+', none repeated; {} stand alone",
+                RESERVED_SCOPES.join(" and ")
+            ),
+            Kind::Footprint => {
+                format!("1 to {MAX_ENTRIES} '/'-separated paths joined by '+', at most {MAX_VALUE} bytes, or '*' alone")
+            }
         }
     }
+}
+
+/// Why a scope list isn't one ([`Kind::Words`]), or `None`.
+fn words_fault(v: &str) -> Option<String> {
+    let words: Vec<&str> = v.split('+').collect();
+    if words.len() > MAX_SCOPES {
+        return Some(format!("{} scopes: at most {MAX_SCOPES}, joined by '+'", words.len()));
+    }
+    let mut seen = HashSet::new();
+    for w in &words {
+        if !Kind::Word.holds(w) {
+            return Some(format!("{} isn't a scope: a scope is letters, digits and ._/-, joined by '+'", shown(w)));
+        }
+        if !seen.insert(*w) {
+            return Some(format!("the scope {w} is given twice"));
+        }
+    }
+    match words.iter().find(|w| RESERVED_SCOPES.contains(w)) {
+        Some(r) if words.len() > 1 => Some(format!("{r} is reserved and combines with no other scope")),
+        _ => None,
+    }
+}
+
+/// Why a footprint isn't one ([`Kind::Footprint`]), or `None`.
+fn footprint_fault(v: &str) -> Option<String> {
+    if v.is_empty() || v.len() > MAX_VALUE {
+        return Some(format!("a footprint is 1 to {MAX_VALUE} bytes"));
+    }
+    let entries: Vec<&str> = v.split('+').collect();
+    if entries.len() > MAX_ENTRIES {
+        return Some(format!("{} entries: a footprint has at most {MAX_ENTRIES}, joined by '+'", entries.len()));
+    }
+    if entries.len() > 1 && entries.contains(&"*") {
+        return Some("'*' means everything, so it stands alone".into());
+    }
+    for e in entries.iter().filter(|e| **e != "*") {
+        if e.starts_with('/') {
+            return Some(format!("{} starts with '/': an entry is a relative path", shown(e)));
+        }
+        if let Some(seg) = e.split('/').find(|s| s.is_empty() || *s == "." || *s == ".." || s.contains('*')) {
+            let why = if seg.contains('*') { "holds '*', which only stands alone" } else { "is empty, '.' or '..'" };
+            return Some(format!("{}: the segment {} {why}", shown(e), shown(seg)));
+        }
+    }
+    None
 }
 
 /// `YYYY-MM-DD`, a day that exists.
@@ -390,6 +466,9 @@ fn triage_refs(t: &Typed, _: &str) -> Vec<String> {
 
 const SEVERITY: Kind = Kind::OneOf(&["low", "medium", "high", "critical"]);
 
+/// The keys of a type that only says where it applies: `--attr scope=weave+merge-gate`.
+const SCOPED: &[Key] = &[may("scope", Kind::Words)];
+
 /// Every type with a shape. A type not listed here is refused at write, to catch a misspelt one; add it
 /// here (with no keys, if it needs none) to use it.
 pub const SHAPES: &[Shape] = &[
@@ -430,7 +509,13 @@ pub const SHAPES: &[Shape] = &[
     Shape {
         name: "task",
         legacy: Some("task"),
-        keys: &[may("agent", Kind::Word), may("class", Kind::Word), may("branch", Kind::Word)],
+        keys: &[
+            may("agent", Kind::Word),
+            may("class", Kind::Word),
+            may("branch", Kind::Word),
+            may("scope", Kind::Words),
+            may("touches", Kind::Footprint),
+        ],
         refs: &[],
         relations: &[],
         extra: nothing,
@@ -438,7 +523,11 @@ pub const SHAPES: &[Shape] = &[
     Shape {
         name: "decision",
         legacy: Some("decision"),
-        keys: &[need("source", Kind::OneOf(&["owner", "manager"])), need("date", Kind::Date)],
+        keys: &[
+            need("source", Kind::OneOf(&["owner", "manager"])),
+            need("date", Kind::Date),
+            may("scope", Kind::Words),
+        ],
         refs: &[],
         relations: &[],
         extra: nothing,
@@ -464,13 +553,23 @@ pub const SHAPES: &[Shape] = &[
         relations: &[],
         extra: nothing,
     },
+    // A summary of many items, served by bracken brief only once validated (brief-and-intents.md 2.2). Its
+    // sources are its depends_on relations; that count equals its sources of type `of` is the brief's check.
+    Shape {
+        name: "digest",
+        legacy: Some("digest"),
+        keys: &[need("scope", Kind::Words), need("of", Kind::Word), need("count", Kind::Count)],
+        refs: &[],
+        relations: &[RelationKind::DependsOn],
+        extra: nothing,
+    },
     plain_type("note"),
     plain_type("question"),
     plain_type("answer"),
     plain_type("report"),
-    plain_type("gotcha"),
-    plain_type("preference"),
-    plain_type("reference"),
+    scoped_type("gotcha"),
+    scoped_type("preference"),
+    scoped_type("reference"),
     plain_type("process"),
     plain_type("misfire"),
     plain_type("plan"),
@@ -479,6 +578,11 @@ pub const SHAPES: &[Shape] = &[
 /// A type with no keys of its own, which carries its plain tag.
 const fn plain_type(name: &'static str) -> Shape {
     Shape { name, legacy: Some(name), keys: &[], refs: &[], relations: &[], extra: nothing }
+}
+
+/// A type whose only key is an optional `scope`, which carries its plain tag.
+const fn scoped_type(name: &'static str) -> Shape {
+    Shape { name, legacy: Some(name), keys: SCOPED, refs: &[], relations: &[], extra: nothing }
 }
 
 pub fn shape(ty: &str) -> Option<&'static Shape> {
@@ -514,8 +618,10 @@ fn shape_problems(s: &Shape, t: &Typed, statement: &str) -> Vec<String> {
                 k.kind.describe(),
                 k.name
             )),
-            Some(v) if !k.kind.holds(v) => {
-                problems.push(format!("{}:{v}: {} is {}", k.name, k.name, k.kind.describe()))
+            Some(v) => {
+                if let Some(why) = k.kind.fault(k.name, v) {
+                    problems.push(format!("{}:{v}: {why}", k.name))
+                }
             }
             _ => {}
         }
@@ -720,6 +826,153 @@ mod tests {
         let p = read(&many).1.into_vec();
         assert_eq!(p.len(), MAX_PROBLEMS + 1);
         assert_eq!(p.last().map(String::as_str), Some("and 980 more"));
+    }
+
+    /// brief-and-intents.md 2.2: a digest needs its scope, of and count keys and its depends_on relations.
+    #[test]
+    fn a_digest_needs_scope_of_count_and_its_sources() {
+        let full = tags(&["type:digest", "digest", "scope:merge-gate", "of:decision", "count:23"]);
+        let deps = [RelationKind::DependsOn, RelationKind::DependsOn];
+        assert!(check_write("Summary", &full, &deps).is_ok());
+        let e = check_write("Summary", &full, &[]).unwrap_err();
+        assert!(e.contains("a digest is written with its depends_on relation: --depends-on <id>"), "{e}");
+        assert!(check_write("Summary", &full, &[RelationKind::Supports]).is_err());
+        for (missing, key) in [(4, "count"), (3, "of"), (2, "scope")] {
+            let mut t = full.clone();
+            t.remove(missing);
+            let e = check_write("Summary", &t, &deps).unwrap_err();
+            assert!(e.contains(&format!("a digest needs the key {key}")), "{e}");
+        }
+        for bad in ["count:0", "count:many", "count:-1"] {
+            let mut t = full.clone();
+            t[4] = bad.into();
+            assert!(check_write("Summary", &t, &deps).unwrap_err().contains("count is a positive"), "{bad}");
+        }
+        let multi = tags(&["type:digest", "digest", "scope:weave+merge-gate", "of:gotcha", "count:2"]);
+        assert!(check_write("Summary", &multi, &deps).is_ok());
+        let archive = tags(&["type:digest", "digest", "scope:archive", "of:decision", "count:41"]);
+        assert!(check_write("Summary", &archive, &deps).is_ok());
+        // Without its plain tag, as every typed claim.
+        assert!(
+            check_write("Summary", &full[..1].iter().chain(&full[2..]).cloned().collect::<Vec<_>>(), &deps).is_err()
+        );
+    }
+
+    #[test]
+    fn scopes_are_words_joined_by_plus_none_repeated_and_reserved_ones_alone() {
+        for good in ["weave", "weave+merge-gate", "all", "archive", "a+b+c+d+e+f+g+h", "v1.2/x_y"] {
+            assert!(Kind::Words.holds(good), "{good}");
+        }
+        let cases = [
+            ("weave+weave", "the scope weave is given twice"),
+            ("weave+merge-gate+weave", "given twice"),
+            ("all+weave", "all is reserved and combines with no other scope"),
+            ("weave+archive", "archive is reserved"),
+            ("all+archive", "reserved"),
+            ("all+all", "given twice"),
+            ("a+b+c+d+e+f+g+h+i", "9 scopes: at most 8"),
+            ("weave+", "\"\" isn't a scope"),
+            ("+weave", "isn't a scope"),
+            ("we@ve", "isn't a scope"),
+        ];
+        for (bad, why) in cases {
+            assert!(!Kind::Words.holds(bad), "{bad}");
+            let e = Kind::Words.fault("scope", bad).expect("a fault");
+            assert!(e.contains(why), "{bad}: wanted {why:?} in {e}");
+        }
+    }
+
+    /// Several scopes on every scoped type pass, and a bad one is refused on each (decision 85c683e6bd88).
+    #[test]
+    fn decisions_gotchas_preferences_references_and_tasks_take_scopes() {
+        let cases: &[&[&str]] = &[
+            &["type:decision", "decision", "source:manager", "date:2026-12-03"],
+            &["type:gotcha", "gotcha"],
+            &["type:preference", "preference"],
+            &["type:reference", "reference"],
+            &["type:task", "task"],
+        ];
+        for base in cases {
+            let with = |scope: &str| base.iter().map(|t| (*t).to_owned()).chain([format!("scope:{scope}")]).collect();
+            let ok: Vec<String> = with("weave+merge-gate+process");
+            assert!(check_write("x", &ok, &[]).is_ok(), "{base:?}");
+            assert!(check_write("x", &tags(base), &[]).is_ok(), "{base:?} without a scope");
+            for bad in ["weave+weave", "all+weave", "archive+eval"] {
+                let e = check_write("x", &with(bad), &[]).unwrap_err();
+                assert!(e.starts_with(&format!("scope:{bad}: ")), "{base:?} {bad}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn footprints_are_relative_segment_paths_or_star_within_their_limits() {
+        let sixteen = (0..16).map(|n| format!("d{n}")).collect::<Vec<_>>().join("+");
+        for good in [
+            "*",
+            "crates/bracken/src/brief.rs+docs/cli.md",
+            "crates/bracken/src+docs",
+            "docs",
+            "ledger/assets/cash",
+            ".github/workflows",
+            "a..b/c.d",
+            sixteen.as_str(),
+        ] {
+            assert!(Kind::Footprint.holds(good), "{good}");
+        }
+        let seventeen = (0..17).map(|n| format!("d{n}")).collect::<Vec<_>>().join("+");
+        let long = format!("{}/x", "a".repeat(MAX_VALUE));
+        let cases = [
+            ("/etc/passwd", "starts with '/'"),
+            ("docs+/abs", "starts with '/'"),
+            ("crates//bracken", "the segment \"\" is empty"),
+            ("crates/bracken/", "is empty"),
+            ("./crates", "the segment \".\" is empty, '.' or '..'"),
+            ("crates/../scripts", "\"..\""),
+            ("..", "\"..\""),
+            ("docs++cli.md", "is empty"),
+            ("+docs", "is empty"),
+            ("*+docs", "'*' means everything, so it stands alone"),
+            ("docs+*", "stands alone"),
+            ("crates/*", "holds '*'"),
+            ("src/*.rs", "holds '*'"),
+            (seventeen.as_str(), "17 entries: a footprint has at most 16"),
+            (long.as_str(), "1 to 256 bytes"),
+            ("", "1 to 256 bytes"),
+        ];
+        for (bad, why) in cases {
+            assert!(!Kind::Footprint.holds(bad), "{bad}");
+            let e = Kind::Footprint.fault("touches", bad).expect("a fault");
+            assert!(e.contains(why), "{bad}: wanted {why:?} in {e}");
+        }
+        // The 256-byte limit is the tag value's: exactly 256 bytes passes, one more doesn't parse as a tag.
+        let at_limit = format!("{}/{}", "a".repeat(127), "b".repeat(128));
+        assert_eq!(at_limit.len(), MAX_VALUE);
+        assert!(Kind::Footprint.holds(&at_limit));
+        let task = |touches: &str| tags(&["type:task", "task", &format!("touches:{touches}")]);
+        assert!(check_write("x", &task(&at_limit), &[]).is_ok());
+        assert!(check_write("x", &task(&format!("{at_limit}c")), &[]).unwrap_err().contains("a value is 1 to 256"));
+        assert!(check_write("x", &task("crates/bracken+docs"), &[]).is_ok());
+        let e = check_write("x", &task("crates/../x"), &[]).unwrap_err();
+        assert!(e.starts_with("touches:crates/../x: "), "{e}");
+    }
+
+    /// A read reports a bad scope, footprint or digest as it reports any shape problem, never refusing it.
+    #[test]
+    fn a_read_reports_bad_scopes_footprints_and_digests() {
+        let problems = |t: &[&str]| -> Vec<String> {
+            json("x", &tags(t), &[]).expect("typed")["problems"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|p| p.as_str().expect("text").to_owned())
+                .collect()
+        };
+        let p = problems(&["type:task", "task", "touches:/abs+docs", "scope:all+weave"]);
+        assert!(p.iter().any(|p| p.starts_with("touches:/abs+docs: ")), "{p:?}");
+        assert!(p.iter().any(|p| p.contains("all is reserved")), "{p:?}");
+        let p = problems(&["type:digest", "digest", "scope:weave", "of:decision"]);
+        assert_eq!(p, vec!["a digest needs the key count (a positive whole number): --attr count=…".to_owned()]);
+        assert!(problems(&["type:gotcha", "gotcha", "scope:weave+view"]).is_empty());
     }
 
     #[test]
