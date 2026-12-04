@@ -59,7 +59,9 @@
 # every way out: boat run deletes it when the command ends or is interrupted, and once boat has
 # printed the box's id, a box still listed in any state when this exits (or any box, if boat can't
 # list them) is deleted by id. A Ctrl-C before boat prints the id leaves the deletion to boat run
-# alone. In the box, the guards use the bracken cargo just built.
+# alone. In the box, the guards use the bracken cargo just built. A docs-only head (above) runs the
+# local docs-only table, with no box, as --split does (misfire 5f8dc3417710): its table builds nothing,
+# so a box would have no bracken to run the Ground guards with, and here they use the pinned one.
 #
 # Only exactly scripts/test-table or scripts/test-table --split counts as the table: scripts/merge and
 # bk-evidence --reuse take nothing else.
@@ -320,6 +322,8 @@ cd tree
 git fetch -q ../tree.bundle +HEAD:refs/heads/tested +refs/remotes/origin/main:refs/remotes/origin/main
 git checkout -q tested
 setup cargo fetch --locked --target "$(rustc -vV | sed -n "s/^host: //p")"'
+  # The guards' bracken is the one the table builds: a docs-only head builds none, so it never comes
+  # here (--remote and --split run it locally, misfire 5f8dc3417710).
   # shellcheck disable=SC2016 # expanded in the box
   inner="$inner"'
 BRACKEN_BIN="$PWD/target/debug/bracken" scripts/test-table'
@@ -902,8 +906,9 @@ case "${1:-}" in
   --remote)
     shift
     [ $# -eq 0 ] || fail "usage: test-table --remote (it takes no -p: there's no scoped run, decision c8bbb2886be3)"
-    remote
-    exit 0
+    # A docs-only head runs the local docs-only table below, as --split does: the box would build no
+    # bracken for the Ground guards (misfire 5f8dc3417710).
+    "$here/tree-scope" docs-only origin/main HEAD >/dev/null 2>&1 || { remote; exit 0; }
     ;;
   --light)
     shift
