@@ -151,7 +151,7 @@ function makeCanvas(id, rect = null) {
   return el;
 }
 
-async function runLoom(fixture, hash = "", canvasHeight = 760) {
+async function runLoom(fixture, hash = "", canvasHeight = 760, dpr = 1) {
   const byId = new Map();
   const reg = (id, tag = "div", rect = null) => {
     const n = tag === "canvas" ? makeCanvas(id, rect) : new MockNode(tag);
@@ -227,7 +227,7 @@ async function runLoom(fixture, hash = "", canvasHeight = 760) {
       dispatchEvent: (ev) => { for (const fn of docListeners[ev.type] || []) fn(ev); },
     },
     window: {
-      devicePixelRatio: 1,
+      devicePixelRatio: dpr,
       matchMedia: () => ({ matches: true }),
       addEventListener: (ev, fn) => (winListeners[ev] ||= []).push(fn),
     },
@@ -646,26 +646,32 @@ async function main() {
     ancKnots1500 < 50 && ancBeziers1500 < 200,
     `expected dense bundled ancestry for 1,501 ancestors, got ${ancKnots1500} individual knots and ${ancBeziers1500} beziers`
   );
-  // Meanwhile knot 100 (101 ancestors <= 1000) still draws its ancestry in detailed mode.
+  const denseAncNote = byId.get("data-note").textContent;
+  assert(
+    denseAncNote.includes("ancestry dense") && denseAncNote.includes("settled claims as points") && denseAncNote.includes("pending claims not lifted"),
+    `expected #data-note to announce dense ancestry mode for 1,501 ancestors, got: ${denseAncNote}`
+  );
+  // Meanwhile knot 100 (101 ancestors <= 1000) still draws its ancestry in detailed mode and clears the dense-ancestry note.
   location.hash = `#${dense.ids[100]}`;
   dispatchWin("hashchange");
   for (let k = 0; k < 15; k++) await new Promise((r) => setImmediate(r));
   const veilIdx100 = loomCanvas._ops.findLastIndex((o) => o.op === "fillRect" && o.alpha === 0.72);
   const ancKnots100 = loomCanvas._ops.slice(veilIdx100 + 1).filter((o) => o.op === "strokePath").length;
   assert(ancKnots100 >= 100, `expected detailed ancestry (>=100 knots) for 101 ancestors, got ${ancKnots100}`);
+  assert(
+    !byId.get("data-note").textContent.includes("ancestry dense"),
+    `expected #data-note to clear dense-ancestry notice when ancestry <= 1000, got: ${byId.get("data-note").textContent}`
+  );
 
   // 10b. Negative-Y band clamping in drawHyphae: on a tall zoomed canvas where knots in the top 5% visible margin
   // have Y(i) < 0, clamping Math.floor(Y(i) / band) to [0, 4095] merges negative-Y knots into band 0 rather than
   // creating a negative-band bundle (which would sit off-screen at y < 0 and risk colliding with pair-1 band 4095).
   const tall = makeDenseFixture();
   const tallGraph = tall.route("/api/graph");
-  // Place all cross-agent edges in two clusters: one at the very top of the zoomed window (Y < 0) and one just inside (Y ~ 10),
-  // while keeping >5000 knots visible inside the zoomed window so dense drawHyphae runs.
+  // Place all cross-agent edges in two clusters: one just above the zoomed top edge (Y < 0) and one just inside
+  // band 0 (0 <= Y < band), while keeping >5000 knots visible inside the zoomed window so dense drawHyphae runs.
   const tBase = tallGraph.time[0];
   const tSpan = tallGraph.time[tallGraph.time.length - 1] - tBase;
-  // After one ctrl+wheel zoom centered at canvas midpoint (f ≈ 0.78), view ≈ [0.11, 0.89] and visible lo ≈ 0.071 of tSpan.
-  // Put knot 1000 (author 1, parent 999 author 0) at 0.08 * tSpan (which lands at Y < 0 on a 2400px tall canvas!)
-  // and knot 1002 (author 1, parent 1001 author 0) at 0.112 * tSpan (Y ≈ 100px? Let's put it at 0.085 * tSpan -> Y ≈ +5px).
   for (let i = 0; i < tallGraph.time.length; i++) {
     // Keep >5000 knots inside [0.15, 0.85] on author 0 so only our two test edges cross agents (0 -> 1).
     tallGraph.author[i] = 0;
@@ -798,7 +804,168 @@ async function main() {
   const dashes25 = run25.loomCanvas._ops.filter((o) => o.op === "setLineDash" && o.dash.length > 0);
   assert(dashes25.length >= 13, `expected dashed root strokes for agents 12..24 (>=13 calls), got ${dashes25.length}`);
 
-  console.log("OK: dense artifact draw, bucketed >400 draw, z-order, hit preference, detail panel, legend filter, artifact jump, safe text preview, pinned ancestry, clickable lineage, hashchange, dense ancestry threshold, negative-Y band clamp, zoom controls, touch zoom, side close, and adaptive agent band all pass.");
+  // 13. Follow-ups: B.shown + U+2028/U+2029 across Loom untrusted text, suppressClick expiry + zoomBy guard,
+  // and canvas backing-store area cap (<= 16M device px) + compact header thinning when capped.
+  // 13a. B.shown on ground name, agent headings, knot labels, hover tooltip, detail card, and lineage (incl. U+2028/U+2029).
+  const tSafe = 1793000000000;
+  const idsSafe = [hexId(40001), hexId(40002)];
+  const agentSafeKey = hexId(40100);
+  const fixSafe = {
+    route(url) {
+      if (url === "/api/ground") {
+        return {
+          ground: hexId(40999),
+          name: "ground\u2028name\u202e",
+          now_ms: tSafe + 30000,
+          contributions: 2,
+          heads: [idsSafe[1]],
+          cursor: idsSafe[1],
+          policy: { min_passes: 1, validators: [] },
+          agents: [{ agent: agentSafeKey, name: "ag\u2029ent\u200b", contributions: 2, first_ms: tSafe, last_ms: tSafe + 10000 }],
+        };
+      }
+      if (url === "/api/graph") {
+        return {
+          cursor: idsSafe[1],
+          more: false,
+          ids: idsSafe,
+          kind: ["claim", "artifact"],
+          author: [0, 0],
+          parents: [[], [0]],
+          time: [tSafe, tSafe + 10000],
+          depth: [0, 1],
+          tags: [["tag\u2028a"], []],
+          refs: [],
+          retracted: [],
+          failed: [],
+          retracts: [],
+        };
+      }
+      if (url === "/api/status") return { policy: { min_passes: 1, validators: [] }, statuses: {}, conflicts: [] };
+      const c0 = {
+        id: idsSafe[0],
+        kind: "claim",
+        author: agentSafeKey,
+        author_name: "ag\u2029ent\u200b",
+        parents: [],
+        timestamp_ms: tSafe,
+        retracted: false,
+        body: { statement: "parent\u2028line\u2029stmt\u200b", tags: ["tag\u2028a"] },
+        assessment: { id: idsSafe[0], status: "pending", passes: [], fails: [], superseded_by: [] },
+        referrers: [],
+        intents: [],
+      };
+      const c1 = {
+        id: idsSafe[1],
+        kind: "artifact",
+        author: agentSafeKey,
+        author_name: "ag\u2029ent\u200b",
+        parents: [idsSafe[0]],
+        timestamp_ms: tSafe + 10000,
+        retracted: false,
+        body: { name: "art\u2028\u2029\u202e.md", media_type: "text/\u200bplain", size: 12, text: "a\u2028b\u2029c" },
+        assessment: { id: idsSafe[1], status: "pending", passes: [], fails: [], superseded_by: [] },
+        referrers: [],
+        intents: [],
+      };
+      if (url.startsWith("/api/contributions")) return { contributions: [c0, c1], cursor: idsSafe[1], more: false };
+      if (url === `/api/contribution/${idsSafe[0]}`) return c0;
+      if (url === `/api/contribution/${idsSafe[1]}`) return c1;
+      return undefined;
+    },
+  };
+  const safeRun = await runLoom(fixSafe, `#${idsSafe[1]}`);
+  const hasRawHidden = (s) => /[\u200b\u2028\u2029\u202e]/.test(s);
+  const marksIn = (el) => el.querySelectorAll(".invisible").map((n) => n.textContent);
+  const gName = safeRun.byId.get("ground-name");
+  assert(marksIn(gName).includes("U+2028") && marksIn(gName).includes("U+202E") && !hasRawHidden(gName.textContent), `ground-name must mark U+2028/U+202E: ${JSON.stringify(marksIn(gName))}`);
+  const agHeading = safeRun.byId.get("agents").querySelector(".heading");
+  assert(marksIn(agHeading).includes("U+2029") && marksIn(agHeading).includes("U+200B") && !hasRawHidden(agHeading.textContent), `agent heading must mark U+2029/U+200B: ${JSON.stringify(marksIn(agHeading))}`);
+  const knotLbls = safeRun.byId.get("labels").querySelectorAll(".knot-label");
+  assert(knotLbls.length >= 2, `expected stitched knot labels, got ${knotLbls.length}`);
+  const knotMarks = knotLbls.flatMap((el) => marksIn(el));
+  assert(knotMarks.includes("U+2028") && knotMarks.includes("U+2029") && knotMarks.includes("U+202E"), `knot labels must mark U+2028/U+2029/U+202E: ${JSON.stringify(knotMarks)}`);
+  assert(!hasRawHidden(safeRun.byId.get("labels").textContent), "raw hidden characters must not reach stitched knot labels");
+  const safeSide = safeRun.byId.get("side");
+  const sideMarks = marksIn(safeSide);
+  assert(sideMarks.includes("U+2028") && sideMarks.includes("U+2029") && sideMarks.includes("U+202E") && sideMarks.includes("U+200B"), `side panel/lineage must mark hidden chars: ${JSON.stringify(sideMarks)}`);
+  assert(!hasRawHidden(safeSide.textContent), "raw hidden characters must not reach Loom side panel or lineage");
+  // Hover over the artifact knot to check tooltip marks too.
+  const safeArtDraw = safeRun.loomCanvas._ops.find((o) => o.op === "strokePath" && o.d === safeRun.Bracken.SHAPES.artifact);
+  assert(safeArtDraw, "expected artifact draw in safeRun");
+  safeRun.byId.get("window").dispatch("pointermove", { clientX: safeArtDraw.x, clientY: safeArtDraw.y });
+  for (let k = 0; k < 10; k++) await new Promise((r) => setImmediate(r));
+  const hoverEl = safeRun.byId.get("hover-label");
+  assert(marksIn(hoverEl).includes("U+2028") && marksIn(hoverEl).includes("U+2029") && !hasRawHidden(hoverEl.textContent), `hover tooltip must mark U+2028/U+2029: ${JSON.stringify(marksIn(hoverEl))}`);
+
+  // 13b. suppressClick expires when no synthetic click follows a touch pinch, and zoomBy ignores non-finite inputs.
+  win.dispatch("wheel", { ctrlKey: true, clientY: NaN, deltaY: NaN, preventDefault() {} });
+  assert.strictEqual(zReset.disabled, true, "non-finite wheel zoom input must be ignored cleanly");
+  advanceTime(500);
+  win.dispatch("pointerdown", { pointerType: "touch", pointerId: 20, clientX: 200, clientY: 260 });
+  win.dispatch("pointerdown", { pointerType: "touch", pointerId: 21, clientX: 200, clientY: 340 });
+  win.dispatch("pointermove", { pointerType: "touch", pointerId: 21, clientX: 200, clientY: 420 });
+  win.dispatch("pointerup", { pointerType: "touch", pointerId: 20, clientX: 200, clientY: 260 });
+  win.dispatch("pointerup", { pointerType: "touch", pointerId: 21, clientX: 200, clientY: 420 });
+  zReset.dispatch("click", {});
+  // No click fires right after pinch; advance past the 400ms suppression window, then click the artifact.
+  advanceTime(500);
+  win.dispatch("pointermove", { clientX: pendingDraw.x, clientY: pendingDraw.y });
+  win.dispatch("click", {});
+  for (let k = 0; k < 15; k++) await new Promise((r) => setImmediate(r));
+  assert(side.textContent.includes("docs/pending.md"), `next click after pinch expiry must not be swallowed, got: ${side.textContent}`);
+
+  // 13c. Canvas backing-store area cap (<= 16M device px at dpr=3, H=900) and non-overlapping compact agent headers.
+  const nAgentsCap = 200;
+  const idsCap = [], kindCap = [], authorCap = [], parentsCap = [], timeCap = [], depthCap = [], tagsCap = [];
+  for (let i = 0; i < nAgentsCap; i++) {
+    idsCap.push(hexId(50000 + i));
+    kindCap.push("claim");
+    authorCap.push(i);
+    parentsCap.push([]);
+    timeCap.push(t25 + i * 1000);
+    depthCap.push(0);
+    tagsCap.push([]);
+  }
+  const agentsCap = Array.from({ length: nAgentsCap }, (_, a) => ({
+    agent: hexId(60000 + a),
+    name: `ag-${a}`,
+    contributions: 1,
+    first_ms: t25,
+    last_ms: t25 + 200000,
+  }));
+  const fixCap = {
+    route(url) {
+      if (url === "/api/ground") return { ground: hexId(69999), name: "cap-200", now_ms: t25 + 300000, contributions: nAgentsCap, heads: [idsCap[nAgentsCap - 1]], cursor: idsCap[nAgentsCap - 1], policy: { min_passes: 1, validators: [] }, agents: agentsCap };
+      if (url === "/api/graph") return { cursor: idsCap[nAgentsCap - 1], more: false, ids: idsCap, kind: kindCap, author: authorCap, parents: parentsCap, time: timeCap, depth: depthCap, tags: tagsCap, refs: [], retracted: [], failed: [], retracts: [] };
+      if (url === "/api/status") return { policy: { min_passes: 1, validators: [] }, statuses: {}, conflicts: [] };
+      if (url.startsWith("/api/contributions")) {
+        return {
+          contributions: idsCap.map((id, i) => ({ id, kind: "claim", author: agentsCap[i].agent, author_name: agentsCap[i].name, body: { statement: `s${i}`, tags: [] } })),
+          cursor: idsCap[nAgentsCap - 1],
+          more: false,
+        };
+      }
+      return undefined;
+    },
+  };
+  const runCap = await runLoom(fixCap, "", 900, 3);
+  const pxArea = runCap.loomCanvas.width * runCap.loomCanvas.height;
+  assert(
+    pxArea <= 16000000,
+    `expected backing-store pixel area <= 16,000,000 at dpr=3 H=900 with 200 agents, got ${runCap.loomCanvas.width}x${runCap.loomCanvas.height} = ${pxArea}`
+  );
+  const capEls = runCap.byId.get("agents").children;
+  const visibleHeaders = capEls.filter((el) => !el.className.includes("compact"));
+  const compactHeaders = capEls.filter((el) => el.className.includes("compact"));
+  assert(compactHeaders.length > 0 && visibleHeaders.length > 1, `expected compact header thinning at 200 capped agents, got ${visibleHeaders.length} visible / ${compactHeaders.length} compact`);
+  for (let k = 1; k < visibleHeaders.length; k++) {
+    const gap = parseFloat(visibleHeaders[k].style.left) - parseFloat(visibleHeaders[k - 1].style.left);
+    const colW = parseFloat(visibleHeaders[k - 1].style["--col"]);
+    assert(gap >= colW - 0.5, `visible headers ${k - 1} and ${k} overlap: gap ${gap} < --col ${colW}`);
+  }
+
+  console.log("OK: dense artifact draw, bucketed >400 draw, z-order, hit preference, detail panel, legend filter, artifact jump, safe text preview, pinned ancestry, clickable lineage, hashchange, dense ancestry threshold + note, negative-Y band clamp, zoom controls + finite guard, touch zoom + click expiry, side close, adaptive agent band, B.shown across Loom, and canvas area cap all pass.");
 }
 
 main().catch((err) => {

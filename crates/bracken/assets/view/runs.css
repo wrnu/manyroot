@@ -10,9 +10,10 @@
   padding: 1.25rem 1.5rem 3rem;
 }
 .runs-main h2 {
-  font-size: 0.82rem;
-  color: var(--root-faint);
+  font-size: 0.96rem;
+  color: var(--root-dim);
   font-weight: 500;
+  letter-spacing: 0;
   margin: 1.6rem 0 0.6rem;
 }
 .runs-main section:first-child h2 {
@@ -105,9 +106,10 @@
 .mode {
   background: var(--ground-raised);
   border: 1px solid var(--stratum-line);
-  border-top: 3px solid var(--mode-ink, var(--stratum-line));
   border-radius: 3px;
-  padding: 0.7rem 0.9rem 0.8rem;
+  box-shadow: inset 0 3px 0 0 var(--mode-ink, transparent);
+  overflow: hidden;
+  padding: 0.8rem 0.95rem 0.85rem;
 }
 .mode h3 {
   margin: 0 0 0.5rem;
@@ -137,7 +139,7 @@
   font-style: italic;
 }
 .diagnostics .mode {
-  border-top-width: 1px;
+  box-shadow: inset 0 1px 0 0 var(--mode-ink, transparent);
   opacity: 0.92;
 }
 .empty {

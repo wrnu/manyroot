@@ -94,6 +94,43 @@
 .story .what .statement {
   color: var(--root-dim);
 }
+.story li.artifact-preview-item {
+  display: block;
+  margin: 0 0 0.85rem;
+  padding: 0 0 0.75rem;
+  border-bottom: 1px solid var(--stratum-line);
+}
+.artifact-preview-meta {
+  margin: 0 0 0.45rem;
+  color: var(--root-dim);
+  font-size: 0.8rem;
+}
+.preview-toggle {
+  font-size: 0.82rem;
+  padding: 0.24rem 0.7rem;
+}
+.artifact-preview {
+  margin-top: 0.55rem;
+  padding: 0.6rem 0.7rem;
+  max-height: 18rem;
+  overflow: auto;
+  background: var(--ground-deep);
+  border: 1px solid var(--stratum-line);
+  border-radius: 3px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--root-dim);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+.preview-note {
+  margin: 0.45rem 0 0;
+  color: var(--root-faint);
+  font-size: 0.8rem;
+  font-style: italic;
+}
 
 /* SVG text and strokes, from the theme. */
 .stage text {

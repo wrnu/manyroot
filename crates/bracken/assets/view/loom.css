@@ -140,6 +140,10 @@
   background: transparent;
   border: 2px solid var(--agent-ink);
 }
+.agent.compact .heading,
+.agent.compact .count {
+  visibility: hidden;
+}
 
 .labels {
   position: absolute;
@@ -298,8 +302,8 @@
   gap: 0.25rem;
 }
 .zoom-controls button {
-  min-width: 1.85rem;
-  padding: 0.22rem 0.55rem;
+  min-width: 1.95rem;
+  padding: 0.24rem 0.6rem;
 }
 .side-close {
   margin-left: auto;
@@ -344,7 +348,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
-  padding: 0.14rem 0.45rem;
+  padding: 0.22rem 0.5rem;
   font-size: 0.8rem;
   color: var(--root-dim);
   background: transparent;
@@ -364,7 +368,8 @@
   margin-left: 0.1rem;
 }
 .key-jump {
-  padding: 0.08rem 0.38rem;
+  min-width: 1.65rem;
+  padding: 0.18rem 0.45rem;
   font-size: 0.85rem;
   line-height: 1.15;
   color: var(--root-dim);
@@ -401,12 +406,12 @@
   }
   .controls button,
   .controls select {
-    padding: 0.18rem 0.55rem;
+    padding: 0.26rem 0.62rem;
     font-size: 0.78rem;
   }
   .controls .zoom-controls button {
-    min-width: 1.6rem;
-    padding: 0.16rem 0.45rem;
+    min-width: 1.9rem;
+    padding: 0.26rem 0.55rem;
   }
   .controls .key {
     min-width: 0;
