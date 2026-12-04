@@ -266,7 +266,9 @@ Defaults: `--of decision --of gotcha --of preference --of reference`;
    1. **Digests:** current `type:digest` claims with `of:T` and a
       `scope` value in `S`, assessed. Each is one of:
       - *served* (`accepted`): its text in full.
-      - *stale* (`needs_recheck`): its text withheld, and a line
+      - *stale* (`needs_recheck`, and its passes still cover its
+        sources as section 2.2 defines; otherwise it is *unvalidated*,
+        below): its text withheld, and a line
         `STALE digest <id> (<scope>): <n> sources changed`. Then the
         current replacements of the changed sources at `full` (from
         `Assessment::changes`: each supersession's live replacement, or
@@ -402,9 +404,18 @@ Part B is for self-serve queues: the eval suite, research/experiment, and
   the earlier intent:
   - is by the same author, who also wrote the `supersedes` relation;
   - is an intent (`intent_until` holds);
-  - `refines` the same target `T`, by a relation of its author.
+  - `refines` the same target `T`, by a relation of its author;
+  - isn't retracted;
+  - was still live when the later one was written. That means its
+    `until:` is no earlier than the later intent's `until:` minus
+    `--max-for`, since an honest later intent's `until:` is at most
+    `--max-for` after it was written. This uses only the two signed
+    `until:` values, not the reader's clock.
 
-  The root is the last intent reached. An intent that supersedes anything
+  The root is the last intent reached. Without the last two stops, a late
+  supersession, or a renewal of an intent that had expired or been
+  retracted, would inherit an old root and win outright over a holder who
+  intended in good faith in between (finding `fcf4b9482290`). An intent that supersedes anything
   else, such as an old intent on another task, is its own root (finding
   `a6c9ba0b164a`). Otherwise an ancient intent elsewhere would become an
   ancestor of every honest root, and its author would win outright.
@@ -471,7 +482,10 @@ bracken intend <task> --touches crates/bracken/src+docs
   is ready again. Losers have retracted, so nobody inherits it silently.
 - **Renewal:** `intend <task> --renew --for 1h` writes a new intent that
   `supersedes` your current one on that task. Its root, and so its rank,
-  is kept. Long work renews at about a third of its period. Today a
+  is kept. `--renew` refuses an intent that has expired by the writer's
+  clock, or has been retracted: that work is taken afresh with a plain
+  `intend`, which ranks as a new contender. Long work renews at about a
+  third of its period. Today a
   second `intend` makes a second, separate contender. `--renew` replaces
   that.
 - **Crash recovery:** a crashed holder keeps the task until its intent
@@ -504,7 +518,9 @@ so `queue` takes two filters, which `status`, `show` and `brief` take too:
   rulebooks would hold later.
 - `--max-for <duration>` (default `4h`): an intent whose `until:` is more
   than this after the reader's clock is ignored as a contender. `intend`
-  refuses a `--for` beyond it, so honest intents always count. A
+  refuses a `--for` beyond `--max-for` minus a 5-minute skew margin, so
+  3h55m by default. An honest intent near the limit then still counts
+  under a few minutes of clock skew between its writer and the reader. A
   long-lived squat therefore holds nothing, and holding a task means
   renewing it in the open.
 
@@ -513,7 +529,7 @@ so `queue` takes two filters, which `status`, `show` and `brief` take too:
 | Squatting with a long `until:` (up to year 9999 today) | `--max-for` ignores it. |
 | Squatting every ready task with short intents | `--contender` limits who counts. The intents are signed and on the record. The manager can supersede a task to reset it. |
 | A stranger on a public Ground contends | `--contender`. Without it, the header says that anyone's intent counts. |
-| Ranking by an old intent on another task | The root walk stays on `T` (section 3.2). |
+| Ranking by an old intent on another task, or by one that expired or was retracted | The root walk stays on `T`, and stops at a retracted intent or one no longer live when superseded (section 3.2). `--renew` refuses either. |
 | Stale parents: an intent written on old heads, so that it is concurrent with every honest intent, then ground to a small id, wins outright, not only a tie | Possible for any listed contender: causality can't tell a deliberately stale writer from a slow one. It is bounded by `--contender` (only trusted agents), visible (the queue lists every contender, and the late one shows as `contested: winner changed`) and costs the attacker nothing it could keep: its intent expires within `--max-for`. Where contenders aren't trusted, intents are advice only, and the manager assigns work, as this team does today. |
 | Never yielding after losing | Nothing forces a retraction. The loser's intent still loses by the rule, so the queue names the right winner, and the loser's later `implements` is a duplicate on the record. |
 
@@ -543,7 +559,7 @@ advice: it never blocks an `intend`.
 | **1** (this) | This design, and its docs/README.md row | docs; security | merged with the measurements and this plan |
 | **2** | `typed.rs`: the `digest` shape; `scope` (`Kind::Words`, several scopes joined by `+`) on decision, gotcha, preference, reference and task; `Kind::Footprint` and `touches` on task. docs/cli.md and development.md's shape list | CLI; security | shape tests: a digest without `depends_on` or `count` is refused; a repeated scope, or `all` or `archive` with another, is refused; footprint syntax and the limit of 16 |
 | **3** | `bracken brief` (new `crates/bracken/src/brief.rs`), text and `--json`. docs/cli.md *Briefs* | CLI; security | tests on throwaway Grounds: an author-only pass isn't served; with no `--validator`, digests are off and the header says so; a source relation added or retracted after the pass leaves the digest UNVALIDATED, with no text, no scoping and its sources raw, archive included; without `--authority`, decisions print as ids only; a stale digest is withheld and its changes expanded; a new item is shown raw; an `archive` digest hides only when validated; a stranger's decision is filtered by `--authority`; budget degradation never drops a STALE line or an unlisted omission; the same heads give the same bytes. Timed on a Ground copy: p50 under 400 ms |
-| **4** | Intents: the winner rule in `live_intents`; `intend --touches` and `--renew`; `--contender` and `--max-for` (and `intend` refusing a `--for` beyond it); `status` and `show` mark the winner | CLI; security | tests: concurrent intents give the same winner on two replicas with different arrival order; a causally later intent loses; a renewal keeps its rank; an intent superseding an old intent on another task is its own root and doesn't win outright; an `until:` beyond `--max-for` and a non-`--contender` author are ignored; expiry hands the task back |
+| **4** | Intents: the winner rule in `live_intents`; `intend --touches` and `--renew`; `--contender` and `--max-for` (and `intend` refusing a `--for` beyond it); `status` and `show` mark the winner | CLI; security | tests: concurrent intents give the same winner on two replicas with different arrival order; a causally later intent loses; a renewal keeps its rank; an intent superseding an old intent on another task is its own root and doesn't win outright; a supersession of a retracted intent, or of one whose `until:` is before the later's `until:` minus `--max-for`, is its own root; `--renew` refuses an expired or retracted intent; `intend` refuses a `--for` beyond `--max-for` minus 5 minutes; an `until:` beyond `--max-for` and a non-`--contender` author are ignored; expiry hands the task back |
 | **5** | `bracken queue`: states, footprint overlap, `--task`, `--json` | CLI; security | tests for each state and overlap, segment-prefix but not string-prefix; an agents.md row |
 | **6** | Seeding (Ground writes, no code): a digester writes digests of decisions and gotchas by scope (an `archive` one for the Forge era); the manager passes them, or `reviewer` passes the manager's own. Then an `experiment` claim: the builder brief's start-of-task reads become `scripts/bk brief --task <id> --scope <s> --authority manager --validator <v>` | process experiment (AGENTS.md §6) | the metrics below |
 
