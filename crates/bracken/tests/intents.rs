@@ -346,8 +346,10 @@ fn expiry_hands_the_task_back() {
     let dir = tmp.path();
     ground(dir, &["alice", "bob"]);
     let task = bracken(dir, &["claim", "task: parse dates", "--as", "alice"]);
-    let alice = intend(dir, "alice", &task, &["--for", "2s"]);
-    let bob = intend(dir, "bob", &task, &["--for", "4s"]);
+    // Wide enough apart that a loaded machine reads each step before the next expiry: an until is written
+    // to the whole second, so alice's can end up to a second sooner than --for says.
+    let alice = intend(dir, "alice", &task, &["--for", "8s"]);
+    let bob = intend(dir, "bob", &task, &["--for", "16s"]);
     assert_eq!(winner(dir, &task, &[]), Some(alice.clone()));
     let until_ms = |id: &str| json(dir, &["show", id, "--json"])["body"]["tags"][1].as_str().unwrap().to_owned();
     let wait_past = |id: &str| {
