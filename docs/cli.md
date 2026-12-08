@@ -94,6 +94,53 @@ Untriaged and confirmed ones block the claim. These are `log --open`'s rules, wh
 `findings` looks at the claim itself, current or not, merged or not, as the merge gate does. `--json` gives
 `{"claim", "triager", "triager_name", "findings": [{"id", "triage", "task", "blocks"}], "blocking"}`.
 
+## The merge gate
+
+`bracken gate` makes the Ground side of the merge gate's checks (decision `31bb0759ba3c`), the ones
+`scripts/merge` has made in bash and jq, in one command: one `ok` or `FAIL` row per check, and exit 0 only
+if every one is ok. It always opens the replica with a full check, every object read and verified, never
+through the snapshot or the index, whatever `BRACKEN_FULL_CHECK` says, and writes nothing: a tampered cache
+can't change its answer (an object overwritten under the snapshot makes it refuse the replica).
+
+```sh
+bracken gate $PR --pr 7 --validator manager --validator security --min-passes 2
+bracken gate $PR --pr 7 --min-passes 3 --validator manager --validator security --validator reviewer \
+  --require-owner-review --require-owner-approval --approval-names-claim --check-experiments-in AGENTS.md
+bracken gate --batch $BATCH --validator manager --validator security --min-passes 2 --json
+```
+
+Who counts: `--triage-by` (manager by default) and `--owner` (owner by default). A claim the gate reads is
+current if `log --current` shows it and neither of them superseded it; anyone else's supersede is ignored
+and named on a `note  ignored` line (finding `20a7646f3579`). The checks:
+
+- `claim`: the claim is current. With `--pr <n>`, it is a pr claim for PR #n, tagged pr: typed exactly `pr`
+  with conforming typed fields, or untyped with a statement starting `PR #<n> <branch> @ <full sha>:`.
+- `gate`, with `--min-passes` (and `--validator`, `--follow-changes`): accepted under that policy.
+- `findings`: `findings --triager <--triage-by>`'s check: nothing untriaged, every confirmed one deferred.
+- `owner-review`, with `--require-owner-review` (needs `--pr` or `--batch`): a current claim tagged
+  owner-review by `--triage-by` whose first line names the claim's full id and the sha, each as a whole word.
+- `owner`, with `--require-owner-approval`: a current claim tagged approval by `--owner`, not tagged
+  delegated, that `--owner` related `supports` the claim itself; with `--approval-names-claim`, its
+  statement also says `of <full id>:`, as `scripts/owner-approve` writes it.
+- `experiments`, with `--check-experiments-in <file>`: each word of 8 to 64 hex digits in the file that
+  prefixes the id of a claim ever tagged experiment, and each on a `Running:` line, names one current
+  experiment that hasn't ended on `--today` (today, UTC, by default), or one a current decision of
+  `--triage-by`'s supports. An experiment ends on its typed `expires` key, or its `expires: YYYY-MM-DD`
+  line, or 14 days after it was written, and never more than 28 days after. Expired experiments nothing
+  keeps, and malformed ones, are also `note  experiments` lines.
+- `batch`, with `--batch <claim>` (instead of a claim): a current claim of `--triage-by`'s tagged batch,
+  `Batch of <n> on main <sha> tree <key>, tested in this order: 1 PR #<n> <claim> @ <sha>; 2 ...`. Each
+  member then gets the checks above (its rows under `== member <k>`), as a pr claim for its PR naming the
+  sha the batch lists.
+
+`--json` gives `{"ok", "full_check": true, "contributions", "today", "checks": [{"name", "ok", "detail",
+"member"}], "notes": [{"name", "detail"}]}`, plus for a claim `"claim"`, `"pr"` (`{"pr", "branch", "sha",
+"weave_proposal"}` or null) and `"findings"` (as `findings --json` lists them), for a batch `"batch"`
+(`{"id", "main", "tree", "members": [{"place", "pr", "claim", "sha", "branch", "weave_proposal", "findings",
+"ok"}]}`, or null if the batch claim doesn't count), and with `--check-experiments-in` `"experiments"`
+(`{"file", "cited", "problems"}`). What the gate doesn't check is the forge and git: the PR's state on
+GitHub, main, the test passes' scope, the Ground guards and the freeze's paths stay `scripts/merge`'s.
+
 ## Reads from the index
 
 `heads`, `show` (unless `--follow-changes`) and `log` (unless `--open` or `--since <cursor>`) are

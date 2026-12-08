@@ -448,7 +448,7 @@ fn pr_statement(t: &Typed, statement: &str) -> Vec<String> {
 }
 
 /// The proposal scripts/weave-gate reads: the first `Weave proposal ` followed by 64 lowercase hex digits.
-fn weave_proposal(statement: &str) -> Option<&str> {
+pub fn weave_proposal(statement: &str) -> Option<&str> {
     const MARK: &str = "Weave proposal ";
     statement.match_indices(MARK).find_map(|(at, _)| {
         let id = statement.get(at + MARK.len()..at + MARK.len() + 64)?;
