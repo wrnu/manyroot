@@ -10,8 +10,9 @@
 #
 # For each pair, in a scratch worktree at <sha> (removed afterwards if the run left it clean), this
 # checkout's bk-evidence records a run of scripts/test-table on <claim> as manager, and the last two
-# lines of its output show here. With ON set, it tests the merge with ON (bk-evidence --on "$ON") and
-# passes --reuse: when the merged tree's key (scripts/tree-scope: the tree without .bracken/ and docs)
+# lines of its output show here. ON defaults to origin/main when it's unset and origin/main exists, as
+# for --batch and --speculative (decision 31bb0759ba3c); ON= (set, empty) opts out and tests the head
+# alone. With ON non-empty, it tests the merge with ON (bk-evidence --on "$ON") and passes --reuse: when the merged tree's key (scripts/tree-scope: the tree without .bracken/ and docs)
 # already has the manager's pass of the whole table on a pr claim of the same PR, only the Ground
 # guards run, and the evidence cites that pass (owner decision 642a47c04a10). So re-verifying after
 # main moved only in docs or the Ground costs the guards alone. The main checkout's
@@ -108,6 +109,12 @@ if $weave; then
     "$here/weave-gate" record "$pair" || { status=1; echo "verify-seq: $pair: not counted by Weave; run git's counted run" >&2; }
   done
   exit "$status"
+fi
+
+# A single run tests main merged with the head, like --batch and --speculative (decision 31bb0759ba3c):
+# ON defaults to origin/main when it's unset and origin/main exists. ON= (set, empty) tests the head alone.
+if [ -z "${ON+x}" ] && git rev-parse --verify -q 'origin/main^{commit}' >/dev/null; then
+  ON=origin/main
 fi
 
 # Free space where the runs' worktrees and builds go (process 11f1ac552f26): a warning below 50 GB, and

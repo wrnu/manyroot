@@ -94,6 +94,53 @@ Untriaged and confirmed ones block the claim. These are `log --open`'s rules, wh
 `findings` looks at the claim itself, current or not, merged or not, as the merge gate does. `--json` gives
 `{"claim", "triager", "triager_name", "findings": [{"id", "triage", "task", "blocks"}], "blocking"}`.
 
+## The merge gate
+
+`bracken gate` makes the Ground side of the merge gate's checks (decision `31bb0759ba3c`), the ones
+`scripts/merge` has made in bash and jq, in one command: one `ok` or `FAIL` row per check, and exit 0 only
+if every one is ok. It always opens the replica with a full check, every object read and verified, never
+through the snapshot or the index, whatever `BRACKEN_FULL_CHECK` says, and writes nothing: a tampered cache
+can't change its answer (an object overwritten under the snapshot makes it refuse the replica).
+
+```sh
+bracken gate $PR --pr 7 --validator manager --validator security --min-passes 2
+bracken gate $PR --pr 7 --min-passes 3 --validator manager --validator security --validator reviewer \
+  --require-owner-review --require-owner-approval --approval-names-claim --check-experiments-in AGENTS.md
+bracken gate --batch $BATCH --validator manager --validator security --min-passes 2 --json
+```
+
+Who counts: `--triage-by` (manager by default) and `--owner` (owner by default). A claim the gate reads is
+current if `log --current` shows it and neither of them superseded it; anyone else's supersede is ignored
+and named on a `note  ignored` line (finding `20a7646f3579`). The checks:
+
+- `claim`: the claim is current. With `--pr <n>`, it is a pr claim for PR #n, tagged pr: typed exactly `pr`
+  with conforming typed fields, or untyped with a statement starting `PR #<n> <branch> @ <full sha>:`.
+- `gate`, with `--min-passes` (and `--validator`, `--follow-changes`): accepted under that policy.
+- `findings`: `findings --triager <--triage-by>`'s check: nothing untriaged, every confirmed one deferred.
+- `owner-review`, with `--require-owner-review` (needs `--pr` or `--batch`): a current claim tagged
+  owner-review by `--triage-by` whose first line names the claim's full id and the sha, each as a whole word.
+- `owner`, with `--require-owner-approval`: a current claim tagged approval by `--owner`, not tagged
+  delegated, that `--owner` related `supports` the claim itself; with `--approval-names-claim`, its
+  statement also says `of <full id>:`, as `scripts/owner-approve` writes it.
+- `experiments`, with `--check-experiments-in <file>`: each word of 8 to 64 hex digits in the file that
+  prefixes the id of a claim ever tagged experiment, and each on a `Running:` line, names one current
+  experiment that hasn't ended on `--today` (today, UTC, by default), or one a current decision of
+  `--triage-by`'s supports. An experiment ends on its typed `expires` key, or its `expires: YYYY-MM-DD`
+  line, or 14 days after it was written, and never more than 28 days after. Expired experiments nothing
+  keeps, and malformed ones, are also `note  experiments` lines.
+- `batch`, with `--batch <claim>` (instead of a claim): a current claim of `--triage-by`'s tagged batch,
+  `Batch of <n> on main <sha> tree <key>, tested in this order: 1 PR #<n> <claim> @ <sha>; 2 ...`. Each
+  member then gets the checks above (its rows under `== member <k>`), as a pr claim for its PR naming the
+  sha the batch lists.
+
+`--json` gives `{"ok", "full_check": true, "contributions", "today", "checks": [{"name", "ok", "detail",
+"member"}], "notes": [{"name", "detail"}]}`, plus for a claim `"claim"`, `"pr"` (`{"pr", "branch", "sha",
+"weave_proposal"}` or null) and `"findings"` (as `findings --json` lists them), for a batch `"batch"`
+(`{"id", "main", "tree", "members": [{"place", "pr", "claim", "sha", "branch", "weave_proposal", "findings",
+"ok"}]}`, or null if the batch claim doesn't count), and with `--check-experiments-in` `"experiments"`
+(`{"file", "cited", "problems"}`). What the gate doesn't check is the forge and git: the PR's state on
+GitHub, main, the test passes' scope, the Ground guards and the freeze's paths stay `scripts/merge`'s.
+
 ## Reads from the index
 
 `heads`, `show` (unless `--follow-changes`) and `log` (unless `--open` or `--since <cursor>`) are
@@ -391,6 +438,48 @@ lists them under `live intents:` the same way, after a `contenders:` line. In `-
 `root`, `winner` (true or false), `ignored` (the reason, or null) and `touches` (or null); `show --json`
 and each claim of `status --json` have `winner` (the winning intent's id, or null), and `show --json` and
 `status --json` have `contenders` (the `--contender` keys, or null for any author) and `max_for_ms`.
+
+## Metrics
+
+`bracken metrics` prints the week's process metrics and every experiment's state, read from the Ground and,
+inside a git checkout, its main line (task `511eec021049`, decision `31bb0759ba3c`). It is
+`scripts/metrics` in Rust: the same numbers, under the same `--json` keys, by the rules `scripts/metrics`'s
+header states, and a test runs both on shared fixtures and requires their JSON to agree. It reads only; with
+`--post` it also writes one claim.
+
+```sh
+bracken metrics                         # last complete week (Monday to Sunday, UTC) before today
+bracken metrics --week 2026-11-30 --json
+bracken metrics --reviews --all --json  # review calibration over the whole history
+bracken metrics --post --as runner      # print the line and record it as a claim typed metric
+```
+
+- `--week <Monday>` and `--today <day>` (YYYY-MM-DD, UTC) pick the week, by default the last complete one
+  before today; a week that isn't a Monday, or a date that isn't a real day, is refused. `--ref` names the
+  main line (by default `origin/main`, else `main`) in the git checkout holding the current directory.
+  Outside git, or with neither ref, the git-derived counts (`prs_merged`, `reverts`, `follow_up_fixes`,
+  the reverts in `escapes_14d`) are 0, their ratios null and `builder_pass_minutes` null, so a Ground holding
+  no code reads too.
+- `--json` prints `{week, prs_merged, reverts, follow_up_fixes, findings_real, findings_rejected,
+  findings_untriaged, review_rounds_per_pr, gate_misfires, owner_asks_gated, owner_asks_other,
+  experiments_active, builder_pass_minutes, escapes_14d, perf_claims_without_ab, experiments: [{id, metric,
+  ends, days_left, state, missing}], findings_real_per_pr, findings_rejected_per_pr}`. A ratio is null over
+  nothing; a whole number prints without a fraction.
+- `--reviews` prints review calibration instead of the week's line, seven lines: finding precision (real /
+  (real + rejected), three places) by reviewer, model, severity and class, and the overlap of reviewer's and
+  security's findings on pr heads both reviewed. It reads live records only. With `--json` it adds the
+  object's `reviews` key, `{window, findings, by_reviewer, by_model, by_severity, by_class, dual_review}`,
+  every other key unchanged; `--all` (with `--reviews`, not `--week`) widens only `reviews` to all history.
+- `--post` signs as `--as` (`scripts/metrics --post` passes `runner`) and takes none of `--json`, `--reviews`
+  and `--all`. It checks the identity can sign before it reads anything: if not, it prints and writes
+  nothing. It prints the line, then records it as a claim typed `metric` whose keys are the week and every
+  number (null ones left out), and prints `claim <id>`. It reads the replica as it is: pulling from the
+  team server first, and pushing the claim, stay `scripts/metrics`'s.
+
+The text output makes every Ground string printable (`\u{1b}` for an escape, as `log` does); `--json` keeps
+it as it is. Every pattern is matched by hand in linear time, with no backtracking regex, so a long statement
+or method costs linear time (findings `748a1bed6afa`, `e59772be2e46`, `96f7365f6008`). JSON object keys are
+sorted, unlike `scripts/metrics`'s, which keeps jq's order.
 
 ## Weave
 
