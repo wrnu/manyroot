@@ -46,6 +46,7 @@ macro_rules! println {
 }
 
 // Declared after `println!`, so the modules use it too.
+mod metrics;
 mod served;
 mod watch;
 mod weave;
@@ -515,6 +516,9 @@ enum Command {
     /// diff and verify.
     #[command(subcommand)]
     Weave(weave::WeaveCommand),
+    /// The week's process metrics and every experiment's state, from the Ground and, inside a git checkout,
+    /// its main line; with --reviews, review calibration (docs/cli.md, Metrics). Reads only, unless --post.
+    Metrics(metrics::MetricsArgs),
     /// Write every contribution to a bundle file ("-" for stdout).
     Export { file: PathBuf },
     /// Import contributions from a bundle file ("-" for stdin).
@@ -729,6 +733,7 @@ fn run_in_store(mut s: snapshot::Refreshing, agent: Option<&str>, command: Comma
         }
         Command::Weave(command) => return weave::run(&mut s, agent, command),
         Command::Watch(args) => return watch::run(s.into_inner(), agent, args),
+        Command::Metrics(args) => return metrics::run(&mut s, agent, args),
         Command::Id(IdCommand::New { name, key_dir }) => {
             let id = match key_dir {
                 Some(dir) => s.create_identity_in(&name, &dir)?,
