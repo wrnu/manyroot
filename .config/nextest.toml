@@ -1,7 +1,7 @@
 # cargo-nextest's profiles (decision 4bf44934cb67, from note 7c232382f2d1).
 #
-# Plain `cargo nextest run` and `cargo test` run every test. The `fast` profile, for a builder's run
-# (`cargo nextest run --locked --profile fast`, AGENTS.md's Builder checks), leaves out the slow set: the tests at
+# Plain `cargo nextest run` and `cargo test` run every test. The `fast` profile, optional for a builder's
+# local run (`cargo nextest run --locked --profile fast`), leaves out the slow set: the tests at
 # 30 s or over in one measured run of the workspace. The manager's counted run runs every test, these
 # included.
 #
