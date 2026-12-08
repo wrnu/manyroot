@@ -105,6 +105,8 @@ After each merge, once it's in the main checkout and the pinned binary is upgrad
 
 ## Remote test runs (boat.dev)
 
+Builders record only `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and targeted tests of the crates and test files they changed, never a whole-workspace run (experiment `0dfe63a46104`). The manager's counted `scripts/verify-seq --split` (single or `--batch`) is a PR's one full run, in a box and on this Mac; a single run tests `origin/main` merged with the head unless `ON` says otherwise (`ON=` tests the head alone).
+
 `scripts/test-table --remote` runs the table in a fresh Linux box (the $20/month `box_20` plan, decision `2a9e444218d6`; `boat limits` shows what's left). It commits nothing, pushes only a bundle of HEAD and `origin/main`, and deletes the box on every way out. By hand: `boat run --no-env --push <dir> -- <cmd>`, never `-e`, then check `boat list --all` is empty. A box has no Docker or macOS, so the macOS-only tests (`mod macos_only`) run on this Mac.
 
 ## The research workspace and its Docker run
