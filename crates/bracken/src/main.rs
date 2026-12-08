@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use intents::{INTENT_TAG, Intent, IntentRule, TOUCHES_TAG, UNTIL_TAG, intent_until, live_intents};
 
 mod brief;
+mod gate;
 mod index;
 mod intents;
 mod listing;
@@ -354,6 +355,11 @@ enum Command {
         #[command(flatten)]
         out: Output,
     },
+    /// The merge gate's Ground checks for a claim, or a batch of pr claims, always on a full check of the
+    /// replica (never the snapshot or the index): the claim is current, accepted under a policy, its findings
+    /// triaged and deferred, and on request the owner's review and approval and the experiments a file cites
+    /// (docs/cli.md, The merge gate). One `ok` or `FAIL` row per check; exits 0 only if every one is ok.
+    Gate(gate::GateArgs),
     /// List open conflicts among everything not retracted.
     Conflicts {
         #[command(flatten)]
@@ -683,6 +689,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("{n} contributions verified{note}");
             }
         }
+        // Never through the snapshot or the index: the gate reads every object afresh.
+        Command::Gate(args) => return gate::run(&ground_dir(cli.dir.as_deref())?, args),
         Command::View { port, bind, hosts, runs, policy } => {
             let dir = ground_dir(cli.dir.as_deref())?;
             // Taken before the replica is read, so a write during the read changes it again and the view's
@@ -728,7 +736,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
 /// Runs a command on the replica, opened through its verified snapshot (docs/cli.md, The verified snapshot).
 fn run_in_store(mut s: snapshot::Refreshing, agent: Option<&str>, command: Command) -> Result<ExitCode> {
     match command {
-        Command::Init { .. } | Command::Join { .. } | Command::Verify { .. } | Command::Id(IdCommand::Scope { .. }) => {
+        Command::Init { .. }
+        | Command::Join { .. }
+        | Command::Verify { .. }
+        | Command::Gate(_)
+        | Command::Id(IdCommand::Scope { .. }) => {
             unreachable!("handled before opening a store")
         }
         Command::Weave(command) => return weave::run(&mut s, agent, command),
