@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use manyroot::{Body, ContributionId, Identity, RelationKind, Store, Verdict};
+use manyroot::{Body, Contribution, ContributionId, Identity, RelationKind, Store, Verdict};
 use serde_json::Value;
 
 const MANAGER: usize = 0;
@@ -516,6 +516,38 @@ fn an_experiment_ends_on_its_expires_or_after_fourteen_days_and_never_past_twent
         assert!(!ok && detail.contains(&format!("{} lapsed", &hex(&id)[..12])), "{detail}");
     }
     assert!(!run(&gdir, &[&hex(&pr), "--today", "2026-13-01"]).status.success());
+}
+
+/// A timestamp is its author's claim (finding `1f8a1ccb6f14`): an experiment stamped in the year 10000, or at
+/// the largest time a contribution can hold, is malformed, never a panic, and blocks only where it's cited.
+#[test]
+fn an_experiment_stamped_past_the_year_9999_is_malformed_not_a_crash() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let gdir = tmp.path().join("g");
+    let mut g = Ground::new(&gdir);
+    let pr = g.claim(BUILDER, "x", &["note"]);
+    let active = experiment(&mut g, Some("2099-01-01"));
+    let mut far = Vec::new();
+    for ts in [253_402_300_800_000, u64::MAX] {
+        let heads: Vec<ContributionId> = g.store.graph().heads().collect();
+        let body = Body::Claim { statement: "Experiment: x\nrule: r".into(), tags: vec!["experiment".into()] };
+        let c = Contribution::create(g.store.info().ground, &g.ids[OTHER], heads, ts, body);
+        far.push(c.id());
+        assert!(g.store.add(c).expect("added"), "a new contribution");
+    }
+    let file = agents_md(tmp.path(), &format!("Running: {}\n", &hex(&active)[..12]));
+    let out = run(&gdir, &[&hex(&pr), "--check-experiments-in", file.to_str().expect("utf-8")]);
+    assert!(out.status.success(), "{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let (ok, v) = gate(&gdir, &[&hex(&pr), "--check-experiments-in", file.to_str().expect("utf-8")]);
+    assert!(ok, "{v}");
+    for id in &far {
+        assert!(notes(&v).contains(&format!("{} (it ends after the year 9999", &hex(id)[..12])), "{v}");
+    }
+    let cited: Vec<String> = far.iter().map(|id| hex(id)[..12].to_owned()).collect();
+    let file = agents_md(tmp.path(), &cited.join(" "));
+    let (ok, v) = gate(&gdir, &[&hex(&pr), "--check-experiments-in", file.to_str().expect("utf-8")]);
+    let (_, detail) = row(&v, "experiments", None);
+    assert!(!ok && detail.matches("is malformed (it ends after the year 9999").count() == 2, "{detail}");
 }
 
 fn batch_statement(main: &str, tree: &str, members: &[(u64, &ContributionId, &str)]) -> String {

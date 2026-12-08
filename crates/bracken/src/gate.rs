@@ -29,7 +29,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
@@ -327,19 +327,43 @@ fn hex_words(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The `YYYY-MM-DD` (UTC) of a time in seconds since the epoch.
-fn day_of(secs: u64) -> String {
-    let t = UNIX_EPOCH + Duration::from_secs(secs);
-    humantime::format_rfc3339_seconds(t).to_string()[..10].to_owned()
+/// The `YYYY-MM-DD` (UTC) of a time in seconds since the epoch, by calendar arithmetic, or `None` past
+/// 9999-12-31: a timestamp is its author's claim, so any value must be read without panicking (finding
+/// `1f8a1ccb6f14`), and a five-digit year wouldn't compare as a date string.
+fn day_of(secs: u64) -> Option<String> {
+    // Days from 1970-01-01 to 10000-01-01.
+    const DAYS_TO_10000: u64 = 2_932_897;
+    let days = secs / DAY;
+    if days >= DAYS_TO_10000 {
+        return None;
+    }
+    // Howard Hinnant's civil_from_days, on non-negative days.
+    let z = days as i64 + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
-/// Seconds since the epoch at the start (UTC) of a real day `YYYY-MM-DD`.
+/// Seconds since the epoch at the start (UTC) of a real day `YYYY-MM-DD`, or `None` before 1970.
 fn start_of(day: &str) -> Option<u64> {
     if !typed::is_date(day) {
         return None;
     }
-    let t = humantime::parse_rfc3339(&format!("{day}T00:00:00Z")).ok()?;
-    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+    let num = |r: std::ops::Range<usize>| day.get(r).and_then(|v| v.parse::<i64>().ok());
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    // Howard Hinnant's days_from_civil.
+    let y = y - i64::from(m <= 2);
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days).ok().map(|n| n * DAY)
 }
 
 /// The day an experiment says it ends: its typed expires key if it is typed exactly experiment and conforms,
@@ -370,7 +394,9 @@ fn exp_state(c: &Contribution, today: &str) -> ExpState {
             None => return ExpState::Malformed(format!("its expires date {given} isn't a real date")),
         },
     };
-    let ends = day_of(t.min(start + MAX_DAYS * DAY));
+    let Some(ends) = day_of(t.min(start + MAX_DAYS * DAY)) else {
+        return ExpState::Malformed("it ends after the year 9999, by its timestamp".into());
+    };
     if ends.as_str() < today { ExpState::Expired(ends) } else { ExpState::Active(ends) }
 }
 
@@ -793,7 +819,8 @@ pub fn run(dir: &Path, args: GateArgs) -> Result<ExitCode> {
             ensure!(typed::is_date(d), "--today {d:?} isn't a day, YYYY-MM-DD");
             d.clone()
         }
-        None => day_of(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)),
+        None => day_of(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+            .context("this machine's clock is past the year 9999")?,
     };
     // The full check: every object read and verified, never the snapshot or the index.
     let s = Store::open(dir).with_context(|| format!("the full check of {} failed", dir.display()))?;
@@ -951,7 +978,16 @@ mod tests {
 
     #[test]
     fn days_round_trip() {
-        assert_eq!(day_of(start_of("2026-12-07").expect("a day")), "2026-12-07");
+        for day in ["1970-01-01", "2000-02-29", "2024-12-31", "2026-12-07", "2100-03-01", "9999-12-31"] {
+            assert_eq!(day_of(start_of(day).expect("a day")).as_deref(), Some(day));
+        }
+        assert_eq!(start_of("2026-12-07"), Some(1_796_601_600));
+        assert_eq!(day_of(1_796_601_600 + DAY - 1).as_deref(), Some("2026-12-07"));
         assert!(start_of("2026-02-30").is_none());
+        assert!(start_of("1969-12-31").is_none());
+        // Past 9999-12-31, and at the extreme a timestamp can hold, there is no day and no panic.
+        assert_eq!(day_of(253_402_300_800), None);
+        assert_eq!(day_of(u64::MAX / 1000), None);
+        assert_eq!(day_of(u64::MAX), None);
     }
 }
