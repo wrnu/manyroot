@@ -392,6 +392,48 @@ lists them under `live intents:` the same way, after a `contenders:` line. In `-
 and each claim of `status --json` have `winner` (the winning intent's id, or null), and `show --json` and
 `status --json` have `contenders` (the `--contender` keys, or null for any author) and `max_for_ms`.
 
+## Metrics
+
+`bracken metrics` prints the week's process metrics and every experiment's state, read from the Ground and,
+inside a git checkout, its main line (task `511eec021049`, decision `31bb0759ba3c`). It is
+`scripts/metrics` in Rust: the same numbers, under the same `--json` keys, by the rules `scripts/metrics`'s
+header states, and a test runs both on shared fixtures and requires their JSON to agree. It reads only; with
+`--post` it also writes one claim.
+
+```sh
+bracken metrics                         # last complete week (Monday to Sunday, UTC) before today
+bracken metrics --week 2026-11-30 --json
+bracken metrics --reviews --all --json  # review calibration over the whole history
+bracken metrics --post --as runner      # print the line and record it as a claim typed metric
+```
+
+- `--week <Monday>` and `--today <day>` (YYYY-MM-DD, UTC) pick the week, by default the last complete one
+  before today; a week that isn't a Monday, or a date that isn't a real day, is refused. `--ref` names the
+  main line (by default `origin/main`, else `main`) in the git checkout holding the current directory.
+  Outside git, or with neither ref, the git-derived counts (`prs_merged`, `reverts`, `follow_up_fixes`,
+  the reverts in `escapes_14d`) are 0, their ratios null and `builder_pass_minutes` null, so a Ground holding
+  no code reads too.
+- `--json` prints `{week, prs_merged, reverts, follow_up_fixes, findings_real, findings_rejected,
+  findings_untriaged, review_rounds_per_pr, gate_misfires, owner_asks_gated, owner_asks_other,
+  experiments_active, builder_pass_minutes, escapes_14d, perf_claims_without_ab, experiments: [{id, metric,
+  ends, days_left, state, missing}], findings_real_per_pr, findings_rejected_per_pr}`. A ratio is null over
+  nothing; a whole number prints without a fraction.
+- `--reviews` prints review calibration instead of the week's line, seven lines: finding precision (real /
+  (real + rejected), three places) by reviewer, model, severity and class, and the overlap of reviewer's and
+  security's findings on pr heads both reviewed. It reads live records only. With `--json` it adds the
+  object's `reviews` key, `{window, findings, by_reviewer, by_model, by_severity, by_class, dual_review}`,
+  every other key unchanged; `--all` (with `--reviews`, not `--week`) widens only `reviews` to all history.
+- `--post` signs as `--as` (`scripts/metrics --post` passes `runner`) and takes none of `--json`, `--reviews`
+  and `--all`. It checks the identity can sign before it reads anything: if not, it prints and writes
+  nothing. It prints the line, then records it as a claim typed `metric` whose keys are the week and every
+  number (null ones left out), and prints `claim <id>`. It reads the replica as it is: pulling from the
+  team server first, and pushing the claim, stay `scripts/metrics`'s.
+
+The text output makes every Ground string printable (`\u{1b}` for an escape, as `log` does); `--json` keeps
+it as it is. Every pattern is matched by hand in linear time, with no backtracking regex, so a long statement
+or method costs linear time (findings `748a1bed6afa`, `e59772be2e46`, `96f7365f6008`). JSON object keys are
+sorted, unlike `scripts/metrics`'s, which keeps jq's order.
+
 ## Weave
 
 `bracken weave` keeps source trees in a Weave Ground: file versions and manifests imported from git,
