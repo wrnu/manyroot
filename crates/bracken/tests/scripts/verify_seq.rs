@@ -3,8 +3,10 @@
 use crate::support::*;
 
 /// verify-seq runs each head in a scratch worktree of the main checkout, through the bk-evidence beside it,
-/// as manager; with ON set it tests the merge with ON and asks to reuse a pass of the same tree. The
-/// worktree is gone afterwards. A stub bk-evidence logs where it ran and its arguments.
+/// as manager; with ON set it tests the merge with ON and asks to reuse a pass of the same tree. ON unset
+/// means origin/main when that exists (decision 31bb0759ba3c), and the head alone when it doesn't; ON=
+/// (set, empty) always means the head alone. The worktree is gone afterwards. A stub bk-evidence logs
+/// where it ran and its arguments.
 #[test]
 fn verify_seq_runs_each_head_in_its_own_worktree_and_reuses_only_with_on() {
     for scripts in SCRIPTS {
@@ -20,10 +22,22 @@ fn verify_seq_runs_each_head_in_its_own_worktree_and_reuses_only_with_on() {
         let log = tmp.path().join("log");
         let scratch = tmp.path().join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        for (on, args) in [
-            (Some("origin/main"), "abc123 --as manager --on origin/main --reuse -- scripts/test-table"),
-            (None, "abc123 --as manager -- scripts/test-table"),
+        let (merged, alone) = (
+            "abc123 --as manager --on origin/main --reuse -- scripts/test-table",
+            "abc123 --as manager -- scripts/test-table",
+        );
+        // (origin/main exists, ON, what bk-evidence gets)
+        for (origin, on, args) in [
+            (false, Some("origin/main"), merged),
+            (false, None, alone),
+            (false, Some(""), alone),
+            (true, None, merged),
+            (true, Some(""), alone),
+            (true, Some("origin/main"), merged),
         ] {
+            if origin {
+                assert!(run(&dir, "git", &["update-ref", "refs/remotes/origin/main", "HEAD"]).status.success());
+            }
             let _ = std::fs::remove_file(&log);
             let mut c = command(&dir.join("scripts"), "./verify-seq", &[&format!("abc123:{sha}")]);
             // Whatever this test's own environment holds (finding 6524b6f14aa3): the stub below says
@@ -39,7 +53,7 @@ fn verify_seq_runs_each_head_in_its_own_worktree_and_reuses_only_with_on() {
             let line = std::fs::read_to_string(&log).unwrap();
             let (cwd, got) = line.trim_end().split_once('|').unwrap();
             assert!(cwd.ends_with(&format!("verify-{sha}")), "{scripts}: ran in {cwd}");
-            assert_eq!(got, args, "{scripts}");
+            assert_eq!(got, args, "{scripts}: origin/main {origin}, ON {on:?}");
             assert!(String::from_utf8_lossy(&out.stdout).contains("removed"), "{scripts}");
             let worktrees = String::from_utf8(run(&dir, "git", &["worktree", "list"]).stdout).unwrap();
             assert_eq!(worktrees.lines().count(), 1, "{scripts}: left a worktree: {worktrees}");
@@ -105,7 +119,7 @@ fn verify_seq_runs_only_the_full_table_and_says_why() {
         let claim = lock.split(':').next().unwrap();
         assert_eq!(
             logged.trim_end(),
-            format!("{claim} --as manager -- scripts/test-table|full: the manager's call"),
+            format!("{claim} --as manager --on origin/main --reuse -- scripts/test-table|full: the manager's call"),
             "{scripts}"
         );
         let (_, logged) = seq(&[&pair]);

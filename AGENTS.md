@@ -59,15 +59,15 @@ Don't repeat code, git log or docs. To change your entry, `claim … --supersede
 5. Answer each confirmed finding: a fix in a new head, a deferral proposed as a `question`, or a `contradicts` claim.
 6. Final report (claim `--tag report`, `implements` the task, id sent to the manager): PR URL, head and current `pr` claim; what changed and why; evidence ids per done-when check; what wasn't tested; tests you think wrong (with your claim's id); what you need; process ideas as separate `process` claims.
 
-**Builder checks**, each recorded (experiment `08fc19239548`: no local nextest pass; the box runs the whole table, slow tests and the Linux-target clippy included, answer `3fc621626cc6`):
+**Builder checks**, each recorded (experiment `ba1a98e0a8df`):
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-scripts/test-table --remote
+cargo nextest run --locked --profile fast
 ```
 A head changing `research/` (a sibling workspace `cargo test --workspace` never builds) also records `bash -c 'cd research && cargo test --locked'`, after `cargo build -p bracken` at the root.
 
-**Counted run** (the manager's, on `main` merged with the exact head; GitHub Actions only observes): a head changing only `*.md` and `docs/**` gets fmt and the Ground guards, except `docs/protocol.md` and `docs/design/weave-freeze.md`, which take the full run: fmt, both clippies, `cargo test --workspace` on macOS and Linux, the Ground guards. With the Weave gate on, line main's Weave results on that merged tree can stand in (`scripts/verify-seq --weave`).
+**Counted run** (the manager's `scripts/verify-seq --split`, on `main` merged with the exact head; GitHub Actions only observes): a head changing only `*.md` and `docs/**` gets fmt and the Ground guards, except `docs/protocol.md` and `docs/design/weave-freeze.md`, which take the full run: fmt, both clippies, `cargo test --workspace` on macOS and Linux, the Ground guards. With the Weave gate on, line main's Weave results on that merged tree can stand in (`scripts/verify-seq --weave`).
 
 **Merge.** `scripts/merge` checks and records the gate: the current `pr` claim accepted under its class's policy (builder, low risk: `--validator manager --validator security --min-passes 2`; builder, risky class: add `--validator reviewer`, `--min-passes 3`; manager-authored: `--validator reviewer --validator security --min-passes 2`), every finding triaged and every confirmed one fixed or deferred, the remote head equal to the claimed sha, the counted run, the Ground guards, the freeze's checks, and for a head touching `research/` the manager's research Docker run (development.md). Before running a PR's code, the manager reads its build and dependency changes. After a merge the manager pulls only with `scripts/ground-checkpoint` and `git merge --no-edit <the sha it names>`, upgrades the pinned binary if `crates/bracken` or `crates/manyroot` changed ([releases.md](docs/releases.md)), and removes finished worktrees (clean, nothing unpushed).
 
@@ -76,7 +76,7 @@ A head changing `research/` (a sibling workspace `cargo test --workspace` never 
 **Risky classes:** protocol, storage (`store.rs`, `bundle.rs`), crypto, merge-gate tooling (`scripts/`, `.github/`, the pinned-binary procedure). They, and every manager-authored PR, get an independent review on Gemini 4 Neon (High) as `reviewer`; every PR gets a security review on Claude as `security` (decision `b1b56d75221b`).
 
 - **Briefs** open with three layers: PROJECT (the paragraph in development.md), ARC (the epic and what this PR gives it), TASK (purpose, what must hold, out of scope); then the PR, `pr` claim, class and diff, never the author's conclusions. Each round is a new child, given earlier findings and their handling. At most three rounds; then the manager decides and records why.
-- **A finding** is its own claim: file:line, severity, the requirement it breaks, a concrete counterexample (a failing test where possible), labelled confirmed or possible risk; then the verdict, `pass` or `fail`, as evidence on the `pr` claim, `--method "independent review (<model>) @ <sha>"` or `"security review (<model>) @ <sha>"`. Anything without a requirement behind it goes in the verdict's details as a note.
+- **A finding** is its own claim: file:line, severity, the requirement it breaks, a concrete counterexample (a failing test where possible), labelled confirmed or possible risk; then the verdict, `pass` or `fail`, as evidence on the `pr` claim, `--method "independent review (<model>) @ <sha>"` or `"security review (<model>) @ <sha>"`. Only a confirmed high or medium finding or security risk fails it; non-security lows are named in a pass and deferred (experiment `8ab4efc1c6d6`). Anything without a requirement behind it goes in the verdict's details as a note.
 - **Security** checks, always in full: credentials, data flows, access control and workflow triggers, input handling, supply chain, logging, protocol integrity (one encoding per contribution, validity from it and its parents, strict signatures), secrets in contributions. A real risk is always a finding.
 - **Triage** (manager): `pass` evidence confirms, `fail` rejects with the reason. Only the manager defers a confirmed finding (a `task`, `deferred`, that `depends_on` it), and only if it doesn't make the PR unsafe.
 
@@ -86,4 +86,4 @@ A head changing `research/` (a sibling workspace `cargo test --workspace` never 
 - **One rule in, one rule out:** an experiment that adds a rule names the rule it retires, and this file stays under 12 KB (a test checks).
 - Weekly, the manager runs `scripts/metrics --post`, which records them as `runner`.
 - Anyone proposes with a `process` claim; the manager decides.
-- Running: `08fc19239548` (builders record no local fast nextest pass; metric `builder_pass_minutes`, until 2026-12-03).
+- Running, until 2027-01-04: `8ab4efc1c6d6` (lows don't fail verdicts; `review_rounds_per_pr`), `ba1a98e0a8df` (builders' fast local checks; `builder_pass_minutes`).
